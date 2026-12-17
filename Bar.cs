@@ -78,8 +78,166 @@ class DelayMenu:Window {
     }
 }
 
+sealed class ColorPickerPopover:Window {
+    const double Span=224,MapHeight=140;
+    readonly Action<Color> changed;
+    readonly Border svThumb=Thumb(16),hueThumb=Thumb(20),preview=new Border();
+    readonly GradientStop pure=new GradientStop(Colors.Red,1);
+    readonly TextBox hex=new TextBox();
+    readonly StackPanel swatches=new StackPanel{Orientation=Orientation.Horizontal};
+    double hue,sat,val;
+    bool writing;
+
+    static double Clamp(double n){return Math.Max(0,Math.Min(1,n));}
+    static byte Channel(double n){return (byte)Math.Round(255*Clamp(n));}
+    public static Color FromHsv(double h,double s,double v){
+        // Hue is measured in turns, with red at both ends of the track.
+        double sector=6*Clamp(h),c=v*s,m=v-c,x=c*(1-Math.Abs(sector%2-1));
+        byte hi=Channel(v),mid=Channel(m+x),lo=Channel(m);
+        switch((int)sector){
+            case 0:return Color.FromRgb(hi,mid,lo);
+            case 1:return Color.FromRgb(mid,hi,lo);
+            case 2:return Color.FromRgb(lo,hi,mid);
+            case 3:return Color.FromRgb(lo,mid,hi);
+            case 4:return Color.FromRgb(mid,lo,hi);
+            default:return Color.FromRgb(hi,lo,mid);
+        }
+    }
+    public static void ToHsv(Color color,out double h,out double s,out double v){
+        double r=color.R,g=color.G,b=color.B,max=Math.Max(r,Math.Max(g,b));
+        double range=max-Math.Min(r,Math.Min(g,b));
+        v=max/255;s=max==0?0:range/max;
+        h=range==0?0:(max==r?(g-b)/range:max==g?2+(b-r)/range:4+(r-g)/range)/6;
+        if(h<0)h++;
+    }
+    public static bool TryHex(string text,out Color color){
+        color=Colors.Transparent;
+        if(string.IsNullOrEmpty(text))return false;
+        if(text[0]=='#')text=text.Substring(1);
+        if(text.Length!=6)return false;
+        int rgb=0;
+        foreach(char ch in text){
+            int digit="0123456789ABCDEF".IndexOf(char.ToUpperInvariant(ch));
+            if(digit<0)return false;
+            rgb=rgb*16+digit;
+        }
+        color=Color.FromRgb((byte)(rgb>>16),(byte)(rgb>>8),(byte)rgb);
+        return true;
+    }
+    static Border Thumb(int size){
+        return new Border{Width=size,Height=size,CornerRadius=new CornerRadius(size/2),
+            IsHitTestVisible=false,BorderBrush=Brushes.White,BorderThickness=new Thickness(2),
+            Child=new Border{CornerRadius=new CornerRadius(size/2-2),BorderBrush=Bar.Paint("111318"),BorderThickness=new Thickness(1)}};
+    }
+    static Canvas Track(Border fill,Border thumb,Action<double,double> move){
+        var track=new Canvas{Width=Span,Height=fill.Height,Background=Brushes.Transparent,Cursor=Cursors.Cross};
+        fill.Width=Span;
+        track.Children.Add(fill);track.Children.Add(thumb);
+        Action<MouseEventArgs> drag=e=>{
+            Point p=e.GetPosition(track);
+            move(Clamp(p.X/Span),Clamp(p.Y/track.Height));
+            e.Handled=true;
+        };
+        track.MouseLeftButtonDown+=(s,e)=>{track.CaptureMouse();drag(e);};
+        track.MouseMove+=(s,e)=>{if(track.IsMouseCaptured)drag(e);};
+        track.MouseLeftButtonUp+=(s,e)=>{if(track.IsMouseCaptured){track.ReleaseMouseCapture();drag(e);}};
+        return track;
+    }
+    static LinearGradientBrush Horizontal(){
+        return new LinearGradientBrush{StartPoint=new Point(0,0),EndPoint=new Point(1,0)};
+    }
+    public ColorPickerPopover(Color initial,Action<Color> change,Action revert){
+        changed=change;
+        WindowStyle=WindowStyle.None;AllowsTransparency=true;Background=Brushes.Transparent;
+        Topmost=true;ShowInTaskbar=false;ResizeMode=ResizeMode.NoResize;SizeToContent=SizeToContent.WidthAndHeight;
+        FontFamily=new FontFamily("Segoe UI");FontSize=14;UseLayoutRounding=true;
+        var stack=new StackPanel();
+        Content=new Border{CornerRadius=new CornerRadius(14),Background=Bar.Paint("181B21"),
+            BorderThickness=new Thickness(1),BorderBrush=Bar.Paint("393E49"),Padding=new Thickness(15),Child=stack};
+        var tint=Horizontal();
+        tint.GradientStops.Add(new GradientStop(Colors.White,0));tint.GradientStops.Add(pure);
+        var map=new Border{Height=MapHeight,CornerRadius=new CornerRadius(8),Background=tint,
+            Child=new Border{CornerRadius=new CornerRadius(8),Background=new LinearGradientBrush(
+                Color.FromArgb(0,0,0,0),Colors.Black,90)}};
+        stack.Children.Add(Track(map,svThumb,(x,y)=>{sat=x;val=1-y;Refresh(true,true);}));
+        var spectrum=Horizontal();
+        for(int i=0;i<=6;i++)spectrum.GradientStops.Add(new GradientStop(FromHsv(i/6.0,1,1),i/6.0));
+        var slider=Track(new Border{Height=16,CornerRadius=new CornerRadius(8),Background=spectrum},
+            hueThumb,(x,y)=>{hue=x;Refresh(true,true);});
+        slider.Margin=new Thickness(0,16,0,16);stack.Children.Add(slider);
+        foreach(string code in new[]{"68E6C3","FABC36","FB923C","A855F7","EC4899","22D3EE","84CC16","FFFFFF"}){
+            Color color;
+            TryHex(code,out color);
+            var dot=new Border{Width=21,Height=21,CornerRadius=new CornerRadius(11),Background=new SolidColorBrush(color),
+                Cursor=Cursors.Hand,ToolTip="#"+code,Margin=new Thickness(swatches.Children.Count==0?0:8,0,0,0)};
+            dot.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;SetRgb(color,true,true);};
+            swatches.Children.Add(dot);
+        }
+        stack.Children.Add(swatches);
+        var row=new StackPanel{Orientation=Orientation.Horizontal,Height=34,Margin=new Thickness(0,15,0,0)};
+        preview.Width=38;preview.CornerRadius=new CornerRadius(8);
+        row.Children.Add(preview);
+        var field=new Border{Width=108,Margin=new Thickness(8,0,8,0),Background=Bar.Paint("232730"),
+            BorderBrush=Bar.Paint("393E49"),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(8),Child=hex};
+        hex.Background=Brushes.Transparent;hex.BorderThickness=new Thickness(0);hex.Foreground=Brushes.White;
+        hex.VerticalContentAlignment=VerticalAlignment.Center;hex.TextAlignment=TextAlignment.Center;
+        hex.CaretBrush=Bar.Mint;hex.SelectionBrush=Bar.Mint;
+        hex.GotKeyboardFocus+=(s,e)=>{field.BorderBrush=Bar.Mint;hex.SelectAll();};
+        hex.LostKeyboardFocus+=(s,e)=>{field.BorderBrush=Bar.Paint("393E49");Refresh(true,false);};
+        hex.TextChanged+=(s,e)=>{
+            Color c;
+            if(!writing&&TryHex(hex.Text,out c))SetRgb(c,false,true);
+        };
+        row.Children.Add(field);
+        var done=new Border{Width=62,Background=Bar.Mint,CornerRadius=new CornerRadius(8),Cursor=Cursors.Hand,
+            Child=new TextBlock{Text="Done",Foreground=Bar.Paint("111318"),FontWeight=FontWeights.SemiBold,
+                HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center}};
+        done.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;Close();};
+        row.Children.Add(done);stack.Children.Add(row);
+        SetRgb(initial,true,false);
+        PreviewKeyDown+=(s,e)=>{
+            if(e.Key!=Key.Escape&&e.Key!=Key.Enter)return;
+            e.Handled=true;
+            Close();
+            if(e.Key==Key.Escape)revert();
+        };
+    }
+    void SetRgb(Color c,bool format,bool notify){
+        ToHsv(c,out hue,out sat,out val);
+        Refresh(format,notify);
+    }
+    void Refresh(bool format,bool notify){
+        Color c=FromHsv(hue,sat,val);
+        pure.Color=FromHsv(hue,1,1);
+        Canvas.SetLeft(svThumb,sat*Span-svThumb.Width/2);
+        Canvas.SetTop(svThumb,(1-val)*MapHeight-svThumb.Height/2);
+        Canvas.SetLeft(hueThumb,hue*Span-hueThumb.Width/2);Canvas.SetTop(hueThumb,-2);
+        preview.Background=new SolidColorBrush(c);
+        if(format){
+            writing=true;hex.Text=string.Format("#{0:X2}{1:X2}{2:X2}",c.R,c.G,c.B);writing=false;
+        }
+        if(notify)changed(c);
+    }
+    public void Open(Window owner,FrameworkElement anchor,double scale){
+        Owner=owner;
+        var card=(UIElement)Content;
+        card.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+        Point center=anchor.PointToScreen(new Point(anchor.ActualWidth/2,anchor.ActualHeight/2));
+        var area=Forms.Screen.FromPoint(new System.Drawing.Point((int)center.X,(int)center.Y)).WorkingArea;
+        double w=card.DesiredSize.Width,h=card.DesiredSize.Height;
+        Left=Math.Max(area.Left/scale,Math.Min(center.X/scale-w/2,area.Right/scale-w));
+        double y=owner.Top+owner.ActualHeight+6;
+        if(y+h>area.Bottom/scale)y=owner.Top-h-6;
+        Top=Math.Max(area.Top/scale,Math.Min(y,area.Bottom/scale-h));
+        Show();Activate();
+    }
+}
+
 class Bar:Window,Forms.IWin32Window {
-    public const string AppVersion="0.95";
+    ColorPickerPopover picker;
+    Border customRing;
+    bool dismissingPicker;
+    public const string AppVersion="0.96";
     IntPtr Forms.IWin32Window.Handle {get{return hwnd;}}
     CaptureMode mode;
     FrozenScreen frozen;
@@ -170,6 +328,7 @@ class Bar:Window,Forms.IWin32Window {
         var top=new IntPtr(-1); // HWND_TOPMOST
         if(IsVisible)SetWindowPos(hwnd,top,0,0,0,0,flags);
         if(copyToast!=null&&copyToast.IsVisible)SetWindowPos(new WindowInteropHelper(copyToast).Handle,top,0,0,0,0,flags);
+        if(picker!=null&&picker.IsVisible)SetWindowPos(new WindowInteropHelper(picker).Handle,top,0,0,0,0,flags);
     }
     [STAThread] static void Main(){
         try{Updater.WaitForPrevious();}
@@ -353,6 +512,7 @@ class Bar:Window,Forms.IWin32Window {
     void ShowSelection(SelectionMode mode){
         if(sel==null){
             sel=new Selection{changed=UpdateBox,cancel=Cancel,record=ConfirmSelection,inkChanged=OnSnapInkChanged,PenColor=penColor};
+            sel.dismiss=()=>Dispatcher.BeginInvoke(new Action(DismissSnap));
             sel.PreviewKeyDown+=CaptureKeys;
             sel.PreviewMouseLeftButtonDown+=(s,e)=>HideCopyToast();
             sel.Activated+=(s,e)=>RaiseBar();
@@ -448,6 +608,12 @@ class Bar:Window,Forms.IWin32Window {
         copyTimer.Stop();copyTimer.Start();
     }
     void CopyAndDismiss(){if(CopySnapToClipboard())Reset();}
+    // Click outside the box: leave with the marked-up snap still on the clipboard.
+    void DismissSnap(){
+        if(sel==null||state!=AppState.Ready||mode!=CaptureMode.Snap)return;
+        HideCopyToast();
+        if(CopySnapToClipboard(false))Reset();
+    }
     bool CopySnapToClipboard(bool showToast=true){
         if(frozen==null||state!=AppState.Ready||sel==null||sel.IsDragging)return false;
         try{frozen.CopyToClipboard(captureBox,sel.GetStrokes(),snapCursor);}
@@ -548,6 +714,7 @@ class Bar:Window,Forms.IWin32Window {
         }
     }
     void CloseMenu(){
+        if(picker!=null){var p=picker;picker=null;p.Close();}
         if(binding){binding=false;RestoreHotkey();}
         openMenu=null;updateLabel=null;
         StopMenuProbes();
@@ -870,6 +1037,42 @@ class Bar:Window,Forms.IWin32Window {
         row.Children.Add(new Border{Background=Paint("0F1219"),CornerRadius=new CornerRadius(15),Padding=new Thickness(2),
             VerticalAlignment=VerticalAlignment.Center,Child=group,Margin=new Thickness(0,0,5,0)});
     }
+    void SetPen(Color color){
+        penColor=color;
+        if(sel!=null)sel.PenColor=color;
+        if(liveInk!=null)liveInk.SetColor(color);
+    }
+    void TogglePicker(){
+        bool was=picker!=null;
+        CloseMenu();
+        if(was)return;
+        Color saved=customColor,previous=penColor;
+        bool selected=customSelected,erasing=eraserMode;
+        if(!selected||erasing){
+            customSelected=true;eraserMode=false;
+            SetPen(customColor);SyncInkTool();Build();
+        }
+        var anchor=customRing;
+        var dot=(Border)anchor.Child;
+        var pop=new ColorPickerPopover(customColor,c=>{
+            customColor=c;SetPen(c);
+            dot.Background=new SolidColorBrush(c);
+            ((TextBlock)dot.Child).Foreground=c.R+c.G+c.B>390?Dark:Brushes.White;
+        },()=>{
+            customColor=saved;customSelected=selected;eraserMode=erasing;
+            SetPen(previous);SyncInkTool();Build();
+        });
+        picker=pop;openMenu="color";
+        pop.Closing+=(s,e)=>{if(picker==pop){picker=null;openMenu=null;}};
+        pop.Deactivated+=(s,e)=>{
+            if(picker!=pop)return;
+            // Activation changes before the toolbar receives the matching button-up.
+            if((Mouse.LeftButton==MouseButtonState.Pressed||Mouse.RightButton==MouseButtonState.Pressed)
+                &&new Rect(anchor.RenderSize).Contains(Mouse.GetPosition(anchor)))dismissingPicker=true;
+            CloseMenu();
+        };
+        pop.Open(this,anchor,dpiScale);
+    }
     void Swatch(string name,Color color,bool custom=false){
         bool selected=!eraserMode&&customSelected==custom&&penColor==color;
         var dot=new Border{Background=new SolidColorBrush(color),Width=21,Height=21,CornerRadius=new CornerRadius(11),
@@ -879,17 +1082,21 @@ class Bar:Window,Forms.IWin32Window {
         var ring=new Border{Width=31,Height=31,CornerRadius=new CornerRadius(16),BorderThickness=new Thickness(2),
             BorderBrush=selected?Mint:Brushes.Transparent,Background=Brushes.Transparent,Child=dot,
             Margin=new Thickness(2,0,2,0),Cursor=Cursors.Hand,ToolTip=custom?"Custom · Click again to choose a color":name};
+        if(custom){
+            customRing=ring;
+            ring.MouseLeave+=(s,e)=>dismissingPicker=false;
+            ring.MouseRightButtonUp+=(s,e)=>{
+                e.Handled=true;
+                if(dismissingPicker){dismissingPicker=false;return;}
+                TogglePicker();
+            };
+        }
         ring.MouseLeftButtonUp+=(s,e)=>{
             e.Handled=true;
-            if(custom&&selected){
-                using(var picker=new Forms.ColorDialog{FullOpen=true,Color=System.Drawing.Color.FromArgb(color.R,color.G,color.B)}){
-                    if(!Pick(picker))return;
-                    color=customColor=Color.FromRgb(picker.Color.R,picker.Color.G,picker.Color.B);
-                }
-            }
-            customSelected=custom;penColor=color;
-            if(sel!=null)sel.PenColor=color;
-            if(liveInk!=null)liveInk.SetColor(color);
+            if(custom&&dismissingPicker){dismissingPicker=false;return;}
+            if(custom&&selected){TogglePicker();return;}
+            CloseMenu();
+            customSelected=custom;SetPen(custom?customColor:color);
             eraserMode=false;SyncInkTool();
             Build();
         };
@@ -955,6 +1162,9 @@ class Bar:Window,Forms.IWin32Window {
         if(state==AppState.Ready&&mode==CaptureMode.Snap)CopySnapToClipboard();
     }
     void Build(){
+        // A shortcut can rebuild the toolbar without deactivating the picker.
+        if(picker!=null)CloseMenu();
+        customRing=null;dismissingPicker=false;
         row.Children.Clear();
         micAnchor=null;micBarFill=null;
         if(Choosing){

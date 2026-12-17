@@ -20,7 +20,7 @@ class SelectionDrag {
 
 class Selection : Window {
     public R box;
-    public Action changed, cancel, record;
+    public Action changed, cancel, record, dismiss;
     public double scale;
     public bool SnapDrawMode,EraserMode;
     public InkShape PenShape {get;set;}
@@ -94,7 +94,6 @@ class Selection : Window {
     }
     internal void StartDrag(SelectionDrag pending){
         drag=pending;
-        if(drag.Kind==DragKind.Create){strokes.Clear();InvalidateVisual();}
         if(drag.Kind==DragKind.Draw){
             strokes.Add(new InkStroke{Color=PenColor,Shape=PenShape});
             Append(drag.Anchor);
@@ -134,6 +133,9 @@ class Selection : Window {
         }
         else if(finished.Kind==DragKind.Erase){
             if(finished.ErasedAny)InkChanged();
+        }else if(finished.Kind==DragKind.Create&&!finished.ThresholdCrossed&&SnapDrawMode&&dismiss!=null){
+            // A plain click outside a finished snap means "done": keep the copied ink and leave.
+            dismiss();
         }else changed();
     }
     protected override void OnMouseMove(MouseEventArgs e){
@@ -175,6 +177,8 @@ class Selection : Window {
             int t=create?ay:(drag.Edges&ResizeEdges.Top)!=0?y:original.Top,b=create||(drag.Edges&ResizeEdges.Bottom)!=0?y:original.Bottom;
             int w=Math.Abs(l-r)&~1,h=Math.Abs(t-b)&~1;
             box=w<16||h<16?original:new R(Math.Min(l,r),Math.Min(t,b),w,h);
+            // Only a real new crop discards ink; a slip or tiny drag keeps it.
+            if(create&&box!=original&&HasStrokes)strokes.Clear();
         }
         if(mode!=SelectionMode.PausedHandles)mode=box.IsEmpty?SelectionMode.Select:SelectionMode.Adjust;
         InvalidateVisual();changed();

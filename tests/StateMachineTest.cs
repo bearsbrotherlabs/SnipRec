@@ -6,6 +6,8 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Input;
 using Controls=System.Windows.Controls;
+using Color=System.Windows.Media.Color;
+using Colors=System.Windows.Media.Colors;
 using NAudio.Wave;
 using Forms=System.Windows.Forms;
 using R=System.Drawing.Rectangle;
@@ -228,9 +230,99 @@ class StateMachineTest {
             catch(System.Runtime.InteropServices.COMException){if(i>=9)throw;Forms.Application.DoEvents();Thread.Sleep(35);}
         }
     }
+    static void ColorMath(){
+        var gold=Color.FromRgb(250,188,54);
+        foreach(Color c in new[]{Colors.Red,Colors.Lime,Colors.Blue,Colors.Yellow,Colors.Cyan,
+            Colors.Magenta,Colors.White,Colors.Black,Colors.Gray,gold}){
+            double h,s,v;
+            ColorPickerPopover.ToHsv(c,out h,out s,out v);
+            Check(h>=0&&h<=1&&s>=0&&s<=1&&v>=0&&v<=1,"HSV bounds "+c);
+            Check(ColorPickerPopover.FromHsv(h,s,v)==c,"HSV round trip "+c);
+        }
+        Check(ColorPickerPopover.FromHsv(1,1,1)==Colors.Red,"hue wraps");
+        Color parsed;
+        foreach(string code in new[]{"#68E6C3","68e6c3"})
+            Check(ColorPickerPopover.TryHex(code,out parsed)&&parsed==Color.FromRgb(104,230,195),"mint "+code);
+        foreach(string code in new[]{null,"","#","123","12345","1234567","#12345678","GG0000"," 12345","##ABCDE","12345\0"})
+            Check(!ColorPickerPopover.TryHex(code,out parsed),"invalid hex "+code);
+    }
+    static void PickerKey(ColorPickerPopover pop,Key key){
+        pop.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(pop),Environment.TickCount,key){
+            RoutedEvent=Keyboard.PreviewKeyDownEvent});
+    }
+    static void PickerBehavior(Bar bar,Selection selection){
+        var overlay=new LiveInkOverlay();
+        Set(bar,"liveInk",overlay);
+        Action<Color> verify=c=>{
+            var dot=(Controls.Border)Get<Controls.Border>(bar,"customRing").Child;
+            Check(Get<Color>(bar,"customColor")==c&&Get<Color>(bar,"penColor")==c&&selection.PenColor==c
+                &&Get<Color>(overlay,"color")==c&&((System.Windows.Media.SolidColorBrush)dot.Background).Color==c,
+                "picker sync "+c);
+        };
+        Color gold=Color.FromRgb(250,188,54);
+        ClickSwatch(bar,"Custom");
+        verify(gold);
+        Check(Get<ColorPickerPopover>(bar,"picker")==null,"first click selects");
+        ClickSwatch(bar,"Custom");
+        var pop=Get<ColorPickerPopover>(bar,"picker");
+        Check(pop!=null&&pop.IsVisible&&pop.Owner==bar&&pop.Topmost&&Mouse.Captured==null
+            &&Get<string>(bar,"openMenu")=="color","owned picker without capture");
+        var field=Get<Controls.TextBox>(pop,"hex");
+        Check(field.Text=="#FABC36","initial hex");
+        Get<Controls.StackPanel>(pop,"swatches").Children[0].RaiseEvent(
+            new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){RoutedEvent=UIElement.MouseLeftButtonUpEvent});
+        verify(Color.FromRgb(104,230,195));
+        Check(field.Text=="#68E6C3","quick pick formats hex");
+        field.Text="abcdef";
+        verify(Color.FromRgb(171,205,239));
+        field.Text="#123";
+        verify(Color.FromRgb(171,205,239));
+        PickerKey(pop,Key.Escape);
+        verify(gold);
+        Check(!pop.IsVisible&&Get<string>(bar,"openMenu")==null,"escape closes picker");
+        ClickSwatch(bar,"Red");
+        Color red=selection.PenColor;
+        Get<Controls.Border>(bar,"customRing").RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,
+            Environment.TickCount,MouseButton.Right){RoutedEvent=UIElement.MouseRightButtonUpEvent});
+        pop=Get<ColorPickerPopover>(bar,"picker");
+        Get<Controls.TextBox>(pop,"hex").Text="#FFFFFF";
+        verify(Colors.White);
+        PickerKey(pop,Key.Escape);
+        Check(selection.PenColor==red&&Get<Color>(overlay,"color")==red&&!Get<bool>(bar,"customSelected")
+            &&Get<Color>(bar,"customColor")==gold,"right-click escape restores original pen and custom");
+        ClickSwatch(bar,"Custom");ClickSwatch(bar,"Custom");
+        pop=Get<ColorPickerPopover>(bar,"picker");
+        Get<Controls.TextBox>(pop,"hex").Text="#112233";
+        PickerKey(pop,Key.Enter);
+        verify(Color.FromRgb(17,34,51));
+        Check(!pop.IsVisible,"enter closes picker");
+        ClickSwatch(bar,"Custom");
+        pop=Get<ColorPickerPopover>(bar,"picker");
+        ClickSwatch(bar,"Custom");
+        Check(!pop.IsVisible&&Get<ColorPickerPopover>(bar,"picker")==null,"selected custom toggles picker");
+        ClickSwatch(bar,"Custom");
+        pop=Get<ColorPickerPopover>(bar,"picker");
+        Get<Controls.TextBox>(pop,"hex").Text="FABC36";
+        var inputRow=(Controls.StackPanel)((Controls.Border)Get<Controls.TextBox>(pop,"hex").Parent).Parent;
+        inputRow.Children[2].RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,
+            MouseButton.Left){RoutedEvent=UIElement.MouseLeftButtonUpEvent});
+        Check(!pop.IsVisible&&Get<string>(bar,"openMenu")==null,"done closes picker");
+        verify(gold);
+        ClickSwatch(bar,"Custom");
+        pop=Get<ColorPickerPopover>(bar,"picker");
+        Call(bar,"Build");
+        Check(!pop.IsVisible&&Get<string>(bar,"openMenu")==null,"rebuild closes picker");
+        ClickSwatch(bar,"Custom");
+        pop=Get<ColorPickerPopover>(bar,"picker");
+        Call(bar,"ShapesMenu");
+        Check(!pop.IsVisible&&Get<string>(bar,"openMenu")=="shapes","shapes replaces picker");
+        Call(bar,"CloseMenu");
+        ClickSwatch(bar,"Red");
+        Set(bar,"liveInk",null);overlay.Close();
+    }
     static void ClickSwatch(Bar bar,string name){
         foreach(FrameworkElement item in Get<Controls.StackPanel>(bar,"row").Children){
-            if(!name.Equals(item.ToolTip))continue;
+            if(!name.Equals(item.ToolTip)&&!(name=="Custom"&&item==Get<Controls.Border>(bar,"customRing")))continue;
             item.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){
                 RoutedEvent=UIElement.MouseLeftButtonUpEvent
             });
@@ -284,6 +376,7 @@ class StateMachineTest {
         var box=s.box;
         Check(Get<R>(bar,"captureBox")==box,"box synchronized");
         Check(Get<CaptureMode>(bar,"mode")==CaptureMode.Snap&&s.SnapDrawMode,"default snap");
+        PickerBehavior(bar,s);
         var toast=Get<Window>(bar,"copyToast");
         Check(toast!=null&&toast.IsVisible&&!toast.ShowActivated&&toast.Topmost,"copy toast shown");
         double k=s.scale;
@@ -370,9 +463,17 @@ class StateMachineTest {
         s.StartDrag(s.CreateDrag(a));Call(s,"UpdateDrag",new Point(40,40));LoseCapture(s);
         Check(s.box.Width>box.Width&&ReadClipboard().PixelWidth==s.box.Width,"resize refreshes clipboard");
         s.StartDrag(s.CreateDrag(center));LoseCapture(s);
+        var keptBox=s.box;var realDismiss=s.dismiss;int dismissed=0;s.dismiss=()=>dismissed++;
+        s.StartDrag(s.CreateDrag(new Point(10,10)));LoseCapture(s);
+        Check(dismissed==1&&s.HasStrokes&&s.box==keptBox,"click outside dismisses and keeps ink");
+        s.StartDrag(s.CreateDrag(new Point(10,10)));Call(s,"UpdateDrag",new Point(15,15));LoseCapture(s);
+        Check(dismissed==1&&s.HasStrokes&&s.box==keptBox,"tiny outside drag keeps ink");
+        s.dismiss=realDismiss;
         s.StartDrag(s.CreateDrag(new Point(10,10)));
+        Check(s.HasStrokes,"crop waits for drag");
+        Call(s,"UpdateDrag",new Point(110,110));
         Check(!s.HasStrokes,"new crop clears ink");
-        Call(s,"UpdateDrag",new Point(110,110));LoseCapture(s);
+        LoseCapture(s);
         Check(ReadClipboard().PixelWidth==s.box.Width,"new crop refreshes clipboard");
         s.SetMode(SelectionMode.Adjust,box);s.changed();
         Call(bar,"Settings");Check(Get<DelayMenu>(bar,"menu")!=null,"settings");Call(bar,"CloseMenu");
@@ -577,7 +678,7 @@ class StateMachineTest {
     [STAThread] static int Main(){
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
         try{
-            Tiers();Moves();Audio();Errors();MicHelpers();Grip();Annotations();Lifecycle();
+            Tiers();Moves();Audio();Errors();MicHelpers();Grip();Annotations();ColorMath();Lifecycle();
             Console.WriteLine("PASS: "+checks+" checks");
             return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
