@@ -13,6 +13,7 @@ menu.png
 *.mkv
 *.mp4
 
-# Local session notes & one-off QA captures
+# Local session notes & internal QA scripts/captures
 handoff.md
-qa/evidence/
+qa/
+stage.ps1
