@@ -1,0 +1,1203 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+using System.Runtime.InteropServices;
+using System.Diagnostics;
+using System.Threading.Tasks;
+using Forms=System.Windows.Forms;
+using R=System.Drawing.Rectangle;
+using Path=System.IO.Path;
+
+enum CaptureMode { Snap, Record }
+enum SaveLocationKind { Snaps, Downloads, Custom }
+enum AppState { Idle, Selecting, Ready, Delay, Live, Pausing, Paused, Moving, Saving }
+enum MovePhase { StoppingSegment, Previewing }
+enum PostMoveAction { Pause, Resume, Stop }
+
+class MoveSession {
+    public MovePhase Phase {get;private set;}
+    public PostMoveAction AfterMove {get;private set;}
+    public R Target;
+    public readonly TaskCompletionSource<R> Drop=new TaskCompletionSource<R>();
+    public MoveSession(R box,bool live){
+        Target=box;
+        Phase=live?MovePhase.StoppingSegment:MovePhase.Previewing;
+        AfterMove=live?PostMoveAction.Resume:PostMoveAction.Pause;
+    }
+    public void BeginPreview(){Phase=MovePhase.Previewing;}
+    public void TogglePause(){
+        if(AfterMove!=PostMoveAction.Stop)
+            AfterMove=AfterMove==PostMoveAction.Resume?PostMoveAction.Pause:PostMoveAction.Resume;
+    }
+    public void RequestStop(){AfterMove=PostMoveAction.Stop;}
+}
+
+enum MenuState { Open, Dismissing }
+class DelayMenu:Window {
+    MenuState state=MenuState.Open;
+    public DelayMenu(Window owner,Action dismiss){
+        Owner=owner;
+        // Keep the entire dismissal click away from the selection and toolbar.
+        PreviewMouseDown+=(s,e)=>{
+            if(!new Rect(RenderSize).Contains(e.GetPosition(this)))state=MenuState.Dismissing;
+            if(state==MenuState.Dismissing)e.Handled=true;
+        };
+        PreviewMouseUp+=(s,e)=>{
+            if(state==MenuState.Dismissing){e.Handled=true;dismiss();}
+        };
+        Deactivated+=(s,e)=>dismiss();
+        KeyDown+=(s,e)=>{if(e.Key==Key.Escape)dismiss();};
+    }
+    public void Open(double bottom,double alignRightOffset=-1){
+        var content=(UIElement)Content;
+        content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+        double w=content.DesiredSize.Width,h=content.DesiredSize.Height;
+        Left=alignRightOffset>=0?Owner.Left+Owner.ActualWidth-alignRightOffset:Owner.Left+Owner.ActualWidth-w;
+        Top=Owner.Top+Owner.ActualHeight+h+6<bottom?Owner.Top+Owner.ActualHeight+6:Owner.Top-h-6;
+        Show();UpdateLayout();
+        Mouse.Capture(this,System.Windows.Input.CaptureMode.SubTree);
+    }
+    public void OpenAt(double anchorLeft,double bottom,double screenLeft,double screenRight){
+        var content=(UIElement)Content;
+        content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+        double w=content.DesiredSize.Width,h=content.DesiredSize.Height;
+        Left=Math.Max(screenLeft,Math.Min(anchorLeft,screenRight-w));
+        Top=Owner.Top+Owner.ActualHeight+h+6<bottom?Owner.Top+Owner.ActualHeight+6:Owner.Top-h-6;
+        Show();UpdateLayout();
+        Mouse.Capture(this,System.Windows.Input.CaptureMode.SubTree);
+    }
+    public void Dismiss(){
+        state=MenuState.Dismissing;
+        if(IsMouseCaptured)ReleaseMouseCapture();
+        Close();
+    }
+}
+
+class Bar:Window,Forms.IWin32Window {
+    public const string AppVersion="0.95";
+    IntPtr Forms.IWin32Window.Handle {get{return hwnd;}}
+    CaptureMode mode;
+    FrozenScreen frozen;
+    bool snapCursor,eraserMode;
+    InkShape penShape;
+    Border shapesButton;
+    LiveInkOverlay liveInk;
+    SaveLocationKind saveLocationKind;
+    string customSaveFolder="";
+    uint hotkeyMods=6,hotkeyVk=0x20;
+    bool binding,updating,dialogOpen;
+    TextBlock updateLabel;
+    string updateStatus="Check for updates";
+    Color penColor=Color.FromRgb(255,69,84),customColor=Color.FromRgb(250,188,54);
+    bool customSelected;
+    Border undoButton,clearButton;
+    string ShortcutText {get{return FormatHotkey(hotkeyMods,hotkeyVk);}}
+    internal static string FormatHotkey(uint mods,uint vk){
+        var parts=new List<string>();
+        if((mods&2)!=0)parts.Add("Ctrl");
+        if((mods&4)!=0)parts.Add("Shift");
+        if((mods&1)!=0)parts.Add("Alt");
+        if((mods&8)!=0)parts.Add("Win");
+        parts.Add(new KeyConverter().ConvertToString(KeyInterop.KeyFromVirtualKey((int)vk)));
+        return string.Join(" + ",parts);
+    }
+    void UpdateTray(){
+        tray.Text="SnipRec · "+ShortcutText;
+        tray.ContextMenuStrip.Items[0].Text="Capture / Stop   "+ShortcutText;
+    }
+    void RestoreHotkey(){
+        if(!RegisterHotKey(hwnd,1,hotkeyMods|0x4000,hotkeyVk))
+            Warn(ShortcutText+" could not be restored because another app is using it.");
+    }
+    bool RebindHotkey(uint newMods,uint newVk){
+        UnregisterHotKey(hwnd,1);
+        if(!RegisterHotKey(hwnd,1,newMods|0x4000,newVk)){
+            RestoreHotkey();
+            return false;
+        }
+        hotkeyMods=newMods;hotkeyVk=newVk;
+        SaveSettings();UpdateTray();Build();
+        return true;
+    }
+    string GetSaveFolder(){
+        if(saveLocationKind==SaveLocationKind.Custom&&!string.IsNullOrWhiteSpace(customSaveFolder))return customSaveFolder;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            saveLocationKind==SaveLocationKind.Downloads?"Downloads":"Snaps");
+    }
+    public static Brush Paint(string hex){return (Brush)new BrushConverter().ConvertFromString("#"+hex);}
+    public static Brush Dark=Paint("171A22"),Mint=Paint("68E6C3"),Coral=Paint("FF656F"),Pale=Paint("CED4E2");
+    StackPanel row=new StackPanel{Orientation=Orientation.Horizontal};
+    Selection sel;
+    RecordingOutline outline;
+    RecordingGrip grip;
+    MoveSession move;
+    R captureBox;
+    double dpiScale;
+    Forms.NotifyIcon tray;
+    DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(100)};
+    DispatcherTimer meterTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(45)};
+    Recorder rec;
+    bool mic,system,cursor=true,showTray=true;
+    string micId="";
+    int delay,fps=30;
+    AppState state=AppState.Idle;
+    bool Choosing {get{return state==AppState.Selecting||state==AppState.Ready;}}
+    string last,openMenu;
+    DateTime until;
+    TextBlock time,dimensions;
+    DelayMenu menu;
+    Border micAnchor,micBarFill,micToggle;
+    MicProbe barProbe;
+    string barProbeId;
+    double barLevel;
+    readonly List<MicProbe> menuProbes=new List<MicProbe>();
+    readonly List<Action> meterUpdates=new List<Action>();
+    IntPtr hwnd;
+    bool excluded;
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h,int id,uint mods,uint key);
+    [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h,uint mode);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h,int id);
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint flags);
+    // Selection is a full-screen topmost window; activating it (clicking to draw) lifts it above the bar and toast.
+    void RaiseBar(){
+        const uint flags=0x0001|0x0002|0x0010; // SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
+        var top=new IntPtr(-1); // HWND_TOPMOST
+        if(IsVisible)SetWindowPos(hwnd,top,0,0,0,0,flags);
+        if(copyToast!=null&&copyToast.IsVisible)SetWindowPos(new WindowInteropHelper(copyToast).Handle,top,0,0,0,0,flags);
+    }
+    [STAThread] static void Main(){
+        try{Updater.WaitForPrevious();}
+        catch(TimeoutException ex){MessageBox.Show(ex.Message,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning);return;}
+        string cleanupError=null;
+        try{Updater.CleanupOld(Forms.Application.ExecutablePath);}
+        catch(Exception ex){cleanupError="Could not remove the previous SnipRec executable: "+ex.Message;}
+        bool first;
+        using(var mutex=new System.Threading.Mutex(true,"Local\\SnipRecApp",out first))
+        using(var signal=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,"Local\\SnipRecShow")){
+            if(!first){signal.Set();return;}
+            var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+            var bar=new Bar();
+            if(cleanupError!=null)bar.Warn(cleanupError);
+            System.Threading.ThreadPool.RegisterWaitForSingleObject(signal,(o,b)=>bar.Dispatcher.BeginInvoke(new Action(bar.Begin)),null,-1,false);
+            if(Array.IndexOf(Environment.GetCommandLineArgs(),"--tray")<0)bar.Begin();
+            app.Run();
+        }
+    }
+    static void StyleWindow(Window w,StackPanel content){
+        w.WindowStyle=WindowStyle.None;w.AllowsTransparency=true;w.Background=Brushes.Transparent;
+        w.ShowInTaskbar=false;w.Topmost=true;w.ResizeMode=ResizeMode.NoResize;w.SizeToContent=SizeToContent.WidthAndHeight;
+        w.Content=new Border{Child=content,Background=Dark,CornerRadius=new CornerRadius(15),BorderBrush=Paint("424652"),BorderThickness=new Thickness(1),Padding=new Thickness(7)};
+        w.FontFamily=new FontFamily("Segoe UI");w.FontSize=14;
+    }
+    const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
+    static bool GetStartup(){
+        bool enabled;
+        string error;
+        return TryGetStartup(out enabled,out error)&&enabled;
+    }
+    static bool TryGetStartup(out bool enabled,out string error){
+        enabled=false;
+        error=null;
+        try{
+            using(var k=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey,false))
+                enabled=k!=null && k.GetValue("SnipRec")!=null;
+            return true;
+        }catch(Exception ex){error=ex.Message;return false;}
+    }
+    void SetStartup(bool on){
+        try{
+            using(var k=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey)){
+                if(on)k.SetValue("SnipRec","\""+Forms.Application.ExecutablePath+"\" --tray");
+                else k.DeleteValue("SnipRec",false);
+            }
+        }catch(Exception ex){Warn("Could not update Windows startup: "+ex.Message);}
+    }
+    string settingsFile=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SnipRec","settings.txt");
+    string startupWarning;
+    void LoadSettings(){
+        startupWarning=null;snapCursor=false;
+        mic=system=false;cursor=showTray=true;fps=30;delay=0;micId="";
+        saveLocationKind=SaveLocationKind.Snaps;customSaveFolder="";
+        hotkeyMods=6;hotkeyVk=0x20;
+        try{
+            var lines=System.IO.File.ReadAllLines(settingsFile);
+            var values=(lines.Length==0?"":lines[0]).Split(',');
+            SaveLocationKind location=SaveLocationKind.Snaps;
+            uint mods=6,key=0x20;
+            bool m,s,c,t=true,sc=false;
+            int rate,seconds;
+            if((values.Length<5 || (values.Length>7 && values.Length!=10 && values.Length!=11)) || !bool.TryParse(values[0],out m) || !bool.TryParse(values[1],out s)
+                || !bool.TryParse(values[2],out c) || !int.TryParse(values[3],out rate)
+                || (rate!=30 && rate!=60) || !int.TryParse(values[4],out seconds)
+                || Array.IndexOf(new[]{0,1,3,5,10},seconds)<0
+                || (values.Length>=6 && !bool.TryParse(values[5],out t))
+                || (values.Length==11 && !bool.TryParse(values[10],out sc))
+                || (values.Length>=10 && (!Enum.TryParse(values[7],out location)||!Enum.IsDefined(typeof(SaveLocationKind),location)
+                    || !uint.TryParse(values[8],out mods)||mods>15||!uint.TryParse(values[9],out key)||key==0||key>=255
+                    || (mods==0&&(key<112||key>123))))){
+                startupWarning="Invalid settings.txt. Using defaults. ";
+                try{
+                    System.IO.File.Copy(settingsFile,settingsFile+".bak",true);
+                    startupWarning+="Backed up to "+settingsFile+".bak";
+                }catch(System.IO.IOException ex){startupWarning+="Backup failed: "+ex.Message;}
+                catch(UnauthorizedAccessException ex){startupWarning+="Backup failed: "+ex.Message;}
+                return;
+            }
+            mic=m;system=s;cursor=c;snapCursor=sc;fps=rate;delay=seconds;showTray=t;
+            micId=values.Length>=7?values[6].Trim():"";
+            saveLocationKind=location;customSaveFolder=values.Length>=10&&lines.Length>1?lines[1]:"";
+            hotkeyMods=mods;hotkeyVk=key;
+        }catch(System.IO.FileNotFoundException){return;}
+        catch(System.IO.DirectoryNotFoundException){return;}
+        catch(System.IO.IOException ex){startupWarning="Could not read settings.txt. Using defaults. "+ex.Message;}
+        catch(UnauthorizedAccessException ex){startupWarning="Could not read settings.txt. Using defaults. "+ex.Message;}
+        finally{Recorder.Folder=GetSaveFolder();}
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool MoveFileEx(string source,string destination,int flags);
+    void SaveSettings(){
+        try{
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(settingsFile));
+            string temp=settingsFile+".tmp";
+            string safeMic=(micId??"").Replace(",","").Replace("\r","").Replace("\n","");
+            System.IO.File.WriteAllText(temp,string.Join(",",mic,system,cursor,fps,delay,showTray,safeMic,saveLocationKind,hotkeyVk==0?6u:hotkeyMods,hotkeyVk==0?32u:hotkeyVk,snapCursor)
+                +Environment.NewLine+customSaveFolder);
+            const int replaceExisting=1;
+            if(!MoveFileEx(temp,settingsFile,replaceExisting))throw new System.IO.IOException(new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
+        }catch(System.IO.IOException ex){Warn("Settings could not be saved: "+ex.Message);}
+        catch(UnauthorizedAccessException ex){Warn("Settings could not be saved: "+ex.Message);}
+    }
+    readonly Func<FrozenScreen> capture;
+    public Bar():this(FrozenScreen.Capture){}
+    internal Bar(Func<FrozenScreen> capture){
+        this.capture=capture;
+        LoadSettings();
+        StyleWindow(this,row);
+        hwnd=new WindowInteropHelper(this).EnsureHandle();
+        HwndSource.FromHwnd(hwnd).AddHook(Hook);
+        excluded=SetWindowDisplayAffinity(hwnd,0x11);
+        tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath),Text="SnipRec",Visible=showTray};
+        tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)Shortcut();};
+        tray.BalloonTipClicked+=(s,e)=>Open();
+        var m=new Forms.ContextMenuStrip();
+        m.Items.Add("Capture / Stop",null,(s,e)=>Shortcut());
+        m.Items.Add("Pause / Resume",null,(s,e)=>Pause());
+        m.Items.Add("Open save folder",null,(s,e)=>Open());
+        m.Items.Add("Exit SnipRec",null,(s,e)=>{if(state==AppState.Idle||Choosing||state==AppState.Delay)Application.Current.Shutdown();else MessageBox.Show("Stop and save your recording before exiting.");});
+        tray.ContextMenuStrip=m;UpdateTray();
+        Application.Current.Exit+=(s,e)=>{HideCopyToast();if(copyToast!=null)copyToast.Close();StopMenuProbes();StopBarProbe();ReleaseFrozen();CloseOutline();
+            for(int id=1;id<=3;id++)UnregisterHotKey(hwnd,id);
+            var icon=tray.Icon;tray.Dispose();m.Dispose();if(icon!=null)icon.Dispose();};
+        if(startupWarning!=null)Warn(startupWarning);
+        var busy=new List<string>();
+        if(!RegisterHotKey(hwnd,1,hotkeyMods|0x4000,hotkeyVk))busy.Add(ShortcutText);
+        if(!RegisterHotKey(hwnd,3,0x4006,0x44))busy.Add("Ctrl+Shift+D");
+        if(!RegisterHotKey(hwnd,2,0x4006,0x50))busy.Add("Ctrl+Shift+P");
+        if(busy.Count>0)Warn("Shortcuts already in use: "+string.Join(", ",busy));
+        timer.Tick+=(s,e)=>Tick();timer.Start();
+        meterTimer.Tick+=(s,e)=>TickMeters();
+        PreviewKeyDown+=CaptureKeys;
+    }
+    void CaptureKeys(object sender,KeyEventArgs e){
+        if(e.Key==Key.Escape)Cancel();
+        else if(e.Key==Key.Enter)ConfirmSelection();
+        else if(state==AppState.Ready&&mode==CaptureMode.Snap&&Keyboard.Modifiers==ModifierKeys.Control){
+            if(e.Key==Key.S)SaveSnap();
+            else if(e.Key==Key.Z)UndoSnap();
+            else if(e.Key==Key.C)CopyAndDismiss();
+            else return;
+        }else return;
+        e.Handled=true;
+    }
+    IntPtr Hook(IntPtr h,int msg,IntPtr w,IntPtr l,ref bool handled){
+        if(msg!=0x312)return IntPtr.Zero;
+        handled=true;
+        if(!binding&&!dialogOpen)Dispatcher.BeginInvoke(new Action(()=>{
+            if(w.ToInt32()==1)Shortcut();
+            else if(w.ToInt32()==2)Pause();
+            else ToggleDraw();
+        }));
+        return IntPtr.Zero;
+    }
+    void ErrorNote(StackPanel items,string message){
+        var note=Label(message,Coral,13);
+        note.MaxWidth=310;note.TextWrapping=TextWrapping.Wrap;
+        items.Children.Add(note);
+    }
+    void Warn(string msg){
+        if(tray!=null&&tray.Visible)tray.ShowBalloonTip(4500,"SnipRec",msg,Forms.ToolTipIcon.Warning);
+        else if(hwnd!=IntPtr.Zero)MessageBox.Show(msg,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning);
+    }
+    void Notify(string msg){if(tray!=null&&tray.Visible)tray.ShowBalloonTip(3500,"SnipRec",msg,Forms.ToolTipIcon.Info);}
+    void Open(){if(Choosing)Cancel();
+        System.IO.Directory.CreateDirectory(Recorder.Folder);
+        Process.Start("explorer.exe",System.IO.File.Exists(last)?"/select,\""+last+"\"":"\""+Recorder.Folder+"\"");
+    }
+    void Shortcut(){if(state==AppState.Idle)Begin();else if(state==AppState.Live||state==AppState.Paused||state==AppState.Moving)Stop();else Cancel();}
+    public void Begin(){
+        if(state!=AppState.Idle)return;
+        HideCopyToast();
+        eraserMode=false;
+        mode=CaptureMode.Snap;
+        try{frozen=capture();}catch(Exception e){Fail(e);return;}
+        state=AppState.Selecting;
+        ShowSelection(SelectionMode.Select);
+        sel.Activate();Build();
+    }
+    void ShowSelection(SelectionMode mode){
+        if(sel==null){
+            sel=new Selection{changed=UpdateBox,cancel=Cancel,record=ConfirmSelection,inkChanged=OnSnapInkChanged,PenColor=penColor};
+            sel.PreviewKeyDown+=CaptureKeys;
+            sel.PreviewMouseLeftButtonDown+=(s,e)=>HideCopyToast();
+            sel.Activated+=(s,e)=>RaiseBar();
+            if(frozen!=null)sel.SetBackdrop(frozen.GetBitmapSource(snapCursor));
+        }
+        SyncInkTool();
+        dpiScale=sel.scale;
+        sel.SetMode(mode,captureBox);
+    }
+    void ReleaseFrozen(){
+        if(frozen!=null){frozen.Dispose();frozen=null;}
+    }
+    internal void SwitchMode(CaptureMode next){
+        if(!Choosing||mode==next||sel.IsDragging)return;
+        CloseMenu();
+        if(next==CaptureMode.Record){
+            HideCopyToast();
+            mode=next;
+            sel.SetBackdrop(null);ReleaseFrozen();
+            sel.SnapDrawMode=false;sel.ClearStrokes();
+        }else{
+            Hide();sel.Hide();
+            try{DwmFlush();frozen=capture();}catch(Exception e){Fail(e);return;}
+            mode=next;
+            sel.SetBackdrop(frozen.GetBitmapSource(snapCursor));
+            sel.Show();sel.Activate();
+        }
+        UpdateBox();
+    }
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h,int index);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h,int index,int value);
+    Window copyToast;
+    readonly DispatcherTimer copyTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(1600)};
+    void HideCopyToast(){
+        if(copyTimer!=null)copyTimer.Stop();
+        if(copyToast!=null&&copyToast.IsVisible)copyToast.Hide();
+    }
+    // Places the toast next to the toolbar but never over the selected snap area.
+    Point ToastPosition(double w,double hgt){
+        var area=Forms.Screen.FromHandle(hwnd).WorkingArea;
+        double k=dpiScale,gap=8;
+        var work=new Rect(area.Left/k,area.Top/k,area.Width/k,area.Height/k);
+        var box=captureBox.IsEmpty?Rect.Empty:new Rect(captureBox.X/k,captureBox.Y/k,captureBox.Width/k,captureBox.Height/k);
+        var bar=new Rect(Left,Top,ActualWidth,ActualHeight);
+        double cx=bar.Left+(bar.Width-w)/2,cy=bar.Top+(bar.Height-hgt)/2;
+        bool barBelow=box.IsEmpty||bar.Top>=box.Top+box.Height/2;
+        var tries=new List<Point>();
+        // Far side of the toolbar first (away from the box), then beside it, then outside the box itself.
+        if(barBelow){tries.Add(new Point(cx,bar.Bottom+gap));tries.Add(new Point(cx,bar.Top-hgt-gap));}
+        else{tries.Add(new Point(cx,bar.Top-hgt-gap));tries.Add(new Point(cx,bar.Bottom+gap));}
+        tries.Add(new Point(bar.Right+gap,cy));
+        tries.Add(new Point(bar.Left-w-gap,cy));
+        if(!box.IsEmpty){
+            double bx=box.Left+(box.Width-w)/2;
+            tries.Add(new Point(bx,box.Top-hgt-gap));
+            tries.Add(new Point(bx,box.Bottom+gap));
+            tries.Add(new Point(box.Right+gap,box.Top+(box.Height-hgt)/2));
+            tries.Add(new Point(box.Left-w-gap,box.Top+(box.Height-hgt)/2));
+        }
+        foreach(var p in tries){
+            var r=new Rect(p.X,p.Y,w,hgt);
+            if(work.Contains(r)&&!r.IntersectsWith(bar)&&(box.IsEmpty||!r.IntersectsWith(box)))return p;
+        }
+        // Box fills the screen: settle for not covering the toolbar.
+        var fallback=tries[0];
+        return new Point(Math.Max(work.Left,Math.Min(fallback.X,work.Right-w)),Math.Max(work.Top,Math.Min(fallback.Y,work.Bottom-hgt)));
+    }
+    void ShowCopyToast(){
+        if(hwnd==IntPtr.Zero||!IsVisible)return;
+        if(copyToast==null){
+            var panel=new StackPanel{Orientation=Orientation.Horizontal};
+            var check=Label("\uE73E",Mint,14);
+            check.FontFamily=new FontFamily("Segoe MDL2 Assets");
+            check.Margin=new Thickness(6,0,0,0);
+            panel.Children.Add(check);
+            panel.Children.Add(Label("Copied to clipboard",Brushes.White,13));
+            copyToast=new Window{ShowActivated=false,IsHitTestVisible=false,Focusable=false};
+            StyleWindow(copyToast,panel);
+            ((Border)copyToast.Content).CornerRadius=new CornerRadius(12);
+            copyToast.SourceInitialized+=(s,e)=>{
+                const int exStyle=-20,transparent=0x20,toolWindow=0x80,noActivate=0x08000000;
+                var h=new WindowInteropHelper(copyToast).Handle;
+                SetWindowLong(h,exStyle,GetWindowLong(h,exStyle)|transparent|toolWindow|noActivate);
+            };
+            copyTimer.Tick+=(s,e)=>HideCopyToast();
+        }
+        var content=(UIElement)copyToast.Content;
+        content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+        double w=content.DesiredSize.Width,hgt=content.DesiredSize.Height;
+        var pos=ToastPosition(w,hgt);
+        copyToast.Left=pos.X;copyToast.Top=pos.Y;
+        if(!copyToast.IsVisible)copyToast.Show();
+        copyTimer.Stop();copyTimer.Start();
+    }
+    void CopyAndDismiss(){if(CopySnapToClipboard())Reset();}
+    bool CopySnapToClipboard(bool showToast=true){
+        if(frozen==null||state!=AppState.Ready||sel==null||sel.IsDragging)return false;
+        try{frozen.CopyToClipboard(captureBox,sel.GetStrokes(),snapCursor);}
+        catch(Exception e){HideCopyToast();Warn("Could not copy snap: "+e.Message);return false;}
+        if(showToast)ShowCopyToast();
+        return true;
+    }
+    void OnSnapInkChanged(){
+        if(mode!=CaptureMode.Snap)return;
+        CopySnapToClipboard();RefreshInk();RaiseBar();
+    }
+    void UndoSnap(){sel.UndoStroke();}
+    void SaveSnap(){
+        if(frozen==null||state!=AppState.Ready||sel.IsDragging)return;
+        try{last=frozen.SavePng(GetSaveFolder(),captureBox,sel.GetStrokes(),snapCursor);}
+        catch(Exception e){MessageBox.Show(this,e.Message,"Could not save snap");return;}
+        HideCopyToast();CopySnapToClipboard(false);Reset();
+        Notify("Saved snap to "+Path.GetFileName(GetSaveFolder())+". Click to show.");
+    }
+    void CloseSelection(){
+        var window=sel;
+        sel=null;
+        if(window!=null)window.Close();
+    }
+    void Cancel(){
+        HideCopyToast();
+        if(Choosing||state==AppState.Delay)Reset();
+    }
+    TextBlock Label(string t,Brush c,double size=14){
+        return new TextBlock{Text=t,Foreground=c,FontSize=size,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(8,0,8,0),FontWeight=FontWeights.SemiBold};
+    }
+    Border Button(string icon,string title,string tip,Action click,Brush bg=null,Brush fg=null,StackPanel parent=null){
+        var line=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
+        var ink=fg??Pale;
+        if(icon=="pointer"||icon=="muteMic"||icon=="folder"){
+            var shape=new System.Windows.Shapes.Path{Width=17,Height=17,Stretch=Stretch.Uniform,Margin=new Thickness(7,0,7,0),Stroke=ink,StrokeThickness=1.5,StrokeLineJoin=PenLineJoin.Round,StrokeEndLineCap=PenLineCap.Round};
+            shape.Data=Geometry.Parse(icon=="folder"?"M2,5 L8,5 10,7 20,7 20,18 2,18 Z M2,9 L20,9":icon=="pointer"?"M3,2 L18,11 11,12 7,18 Z":"M7,8 L7,5 A3,3 0 0 1 13,5 L13,10 M12,12 Q7,14 7,9 M4,9 A6,6 0 0 0 14,14 M16,10 L16,9 M10,15 L10,19 M7,19 L13,19 M2,2 L18,18");
+            line.Children.Add(shape);
+        }else if(icon!=""){
+            var glyph=Label(icon,ink,16);glyph.FontFamily=new FontFamily("Segoe MDL2 Assets");line.Children.Add(glyph);
+        }
+        if(title!=""){var titleBlock=Label(title,ink);if(icon!="")titleBlock.Margin=new Thickness(0,0,8,0);line.Children.Add(titleBlock);}
+        var normal=bg??Brushes.Transparent;
+        var b=new Border{CornerRadius=new CornerRadius(9),Background=normal,Child=line,Height=38,MinWidth=38,Padding=new Thickness(3,0,3,0),Margin=new Thickness(2,0,2,0),Cursor=Cursors.Hand,ToolTip=tip};
+        b.MouseEnter+=(s,e)=>b.Background=bg==Coral?Paint("FF8790"):bg==Mint?Paint("91F4DA"):Paint("373E4D");
+        b.MouseLeave+=(s,e)=>b.Background=normal;
+        b.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;click();};
+        (parent??row).Children.Add(b);return b;
+    }
+    void Divider(){row.Children.Add(new Border{Background=Paint("393E49"),Width=1,Height=22,Margin=new Thickness(5,0,5,0)});}
+    void Toggle(string icon,string name,bool on,Action change){
+        Button(icon,"",name+(on?" on":" off"),()=>{change();SaveSettings();Build();},on?Paint("1D3938"):null,on?Mint:Pale);
+    }
+    readonly List<Task> pendingProbeDisposals=new List<Task>();
+    void DisposeProbe(MicProbe probe){
+        probe.Dispose();
+        pendingProbeDisposals.RemoveAll(t=>t.IsCompleted);
+        if(probe.Disposing!=null&&!probe.Disposing.IsCompleted)pendingProbeDisposals.Add(probe.Disposing);
+    }
+    void StopMenuProbes(){
+        meterUpdates.Clear();
+        foreach(var p in menuProbes)DisposeProbe(p);
+        menuProbes.Clear();
+        if(barProbe==null)meterTimer.Stop();
+    }
+    void StopBarProbe(){
+        if(barProbe!=null){DisposeProbe(barProbe);barProbe=null;}
+        barProbeId=null;barLevel=0;
+        if(micBarFill!=null)micBarFill.Height=0;
+        if(menuProbes.Count==0)meterTimer.Stop();
+    }
+    void SyncBarProbe(){
+        bool want=mode==CaptureMode.Record && state==AppState.Ready && mic && openMenu!="mic";
+        if(!want){StopBarProbe();return;}
+        string key=micId??"";
+        if(barProbe==null || barProbeId!=key){
+            StopBarProbe();
+            barProbeId=key;
+            barProbe=new MicProbe(key);
+        }
+        if(!meterTimer.IsEnabled)meterTimer.Start();
+    }
+    void TickMeters(){
+        if(meterUpdates.Count>0){
+            foreach(var update in meterUpdates)update();
+        }
+        if(barProbe!=null && micBarFill!=null){
+            if(barProbe.Failed){
+                micBarFill.Height=18;micBarFill.Background=Coral;
+                micToggle.ToolTip="Microphone unavailable: "+(barProbe.Error??"Unknown error");
+                return;
+            }
+            double raw=AudioDevices.ToMeterLevel(barProbe.ConsumePeak());
+            barLevel=Math.Max(raw,barLevel*0.72);
+            if(barLevel<0.01)barLevel=0;
+            micBarFill.Height=barLevel*18.0;
+            micBarFill.Background=barLevel>0.9?Coral:Mint;
+        }
+    }
+    void CloseMenu(){
+        if(binding){binding=false;RestoreHotkey();}
+        openMenu=null;updateLabel=null;
+        StopMenuProbes();
+        if(menu!=null){var m=menu;menu=null;m.Dismiss();}
+        SyncBarProbe();
+    }
+    void MicControl(){
+        var ink=mic?Mint:Pale;
+        var baseBg=mic?Paint("1D3938"):Brushes.Transparent;
+        var leftContent=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
+        if(mic){
+            var glyph=Label("\uE720",ink,16);glyph.FontFamily=new FontFamily("Segoe MDL2 Assets");glyph.Margin=new Thickness(7,0,5,0);
+            leftContent.Children.Add(glyph);
+            micBarFill=new Border{Width=4,Height=0,CornerRadius=new CornerRadius(2),Background=Mint,VerticalAlignment=VerticalAlignment.Bottom};
+            var track=new Border{Width=4,Height=18,CornerRadius=new CornerRadius(2),Background=Paint("122526"),Child=micBarFill,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,6,0)};
+            leftContent.Children.Add(track);
+        }else{
+            micBarFill=null;
+            var shape=new System.Windows.Shapes.Path{Width=17,Height=17,Stretch=Stretch.Uniform,Margin=new Thickness(7,0,7,0),Stroke=ink,StrokeThickness=1.5,StrokeLineJoin=PenLineJoin.Round,StrokeEndLineCap=PenLineCap.Round};
+            shape.Data=Geometry.Parse("M7,8 L7,5 A3,3 0 0 1 13,5 L13,10 M12,12 Q7,14 7,9 M4,9 A6,6 0 0 0 14,14 M16,10 L16,9 M10,15 L10,19 M7,19 L13,19 M2,2 L18,18");
+            leftContent.Children.Add(shape);
+        }
+        var toggleBtn=new Border{
+            CornerRadius=new CornerRadius(9,0,0,9),Background=Brushes.Transparent,Child=leftContent,
+            Height=38,MinWidth=36,Padding=new Thickness(2,0,1,0),Cursor=Cursors.Hand,
+            ToolTip="Microphone "+(mic?"on":"off")
+        };
+        micToggle=toggleBtn;
+        toggleBtn.MouseEnter+=(s,e)=>toggleBtn.Background=Paint("373E4D");
+        toggleBtn.MouseLeave+=(s,e)=>toggleBtn.Background=Brushes.Transparent;
+        toggleBtn.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;mic=!mic;SaveSettings();Build();};
+
+        var sep=new Border{Width=1,Height=20,Background=mic?Paint("2D5452"):Paint("393E49"),VerticalAlignment=VerticalAlignment.Center};
+
+        var arrow=new TextBlock{Text="▾",Foreground=ink,FontSize=11,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
+        var pickBtn=new Border{
+            CornerRadius=new CornerRadius(0,9,9,0),Background=Brushes.Transparent,Child=arrow,
+            Height=38,Width=22,Cursor=Cursors.Hand,ToolTip="Choose microphone"
+        };
+        pickBtn.MouseEnter+=(s,e)=>pickBtn.Background=Paint("373E4D");
+        pickBtn.MouseLeave+=(s,e)=>pickBtn.Background=Brushes.Transparent;
+        pickBtn.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;MicMenu();};
+
+        var split=new StackPanel{Orientation=Orientation.Horizontal};
+        split.Children.Add(toggleBtn);split.Children.Add(sep);split.Children.Add(pickBtn);
+        micAnchor=new Border{CornerRadius=new CornerRadius(9),Background=baseBg,Child=split,Height=38,Margin=new Thickness(2,0,2,0)};
+        row.Children.Add(micAnchor);
+    }
+    void MicMenu(){
+        bool was=openMenu=="mic";CloseMenu();if(was)return;
+        openMenu="mic";
+        StopBarProbe();
+        var items=new StackPanel{MinWidth=315};
+        menu=new DelayMenu(this,CloseMenu);StyleWindow(menu,items);
+
+        var header=new Grid{Margin=new Thickness(10,4,10,6)};
+        header.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        header.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        var hTitle=new TextBlock{Text="Microphone",Foreground=Pale,FontSize=12,FontWeight=FontWeights.SemiBold};
+        var hLive=new TextBlock{Text="Live level",Foreground=Paint("858D9F"),FontSize=11,VerticalAlignment=VerticalAlignment.Center};
+        Grid.SetColumn(hTitle,0);Grid.SetColumn(hLive,1);
+        header.Children.Add(hTitle);header.Children.Add(hLive);
+        items.Children.Add(header);
+        items.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,0,8,4)});
+
+        List<MicDevice> mics=null;
+        try{mics=AudioDevices.ListMics();}
+        catch(Exception ex){ErrorNote(items,"Could not list microphones: "+ex.Message);}
+        if(mics!=null&&mics.Count==0){
+            var empty=Label("No active microphones found",Pale,13);
+            empty.Margin=new Thickness(12,10,12,10);
+            items.Children.Add(empty);
+        }else if(mics!=null){
+            var probes=new Dictionary<string,MicProbe>();
+            var sharedPeaks=new Dictionary<string,float>();
+            foreach(var d in mics){
+                var p=new MicProbe(d.Id);
+                probes[d.Id]=p;
+                menuProbes.Add(p);
+                sharedPeaks[d.Id]=0f;
+            }
+            // Sample each physical probe once per tick so Default + matching device share the same peak.
+            meterUpdates.Add(()=>{
+                foreach(var kv in probes)sharedPeaks[kv.Key]=kv.Value.Failed?0f:kv.Value.ConsumePeak();
+            });
+            MicDevice def=mics.Find(x=>x.IsDefault);
+            if(def==null)items.Children.Add(Label("No default microphone set",Paint("858D9F"),13));
+            else{
+                bool matchesActive=!string.IsNullOrEmpty(micId) && mics.Exists(x=>x.Id==micId);
+                string defSub=(!string.IsNullOrEmpty(micId) && !matchesActive)?"Unplugged · using "+def.Name:def.Name;
+                MicMenuRowShared(items,"Default microphone",defSub,"",!matchesActive,probes[def.Id],()=>sharedPeaks[def.Id]);
+            }
+            items.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,4,8,4)});
+            foreach(var d in mics){
+                string devId=d.Id;
+                MicMenuRowShared(items,d.Name,null,devId,micId==devId,probes[devId],()=>sharedPeaks[devId]);
+            }
+            meterTimer.Start();
+        }
+        var screen=Forms.Screen.FromHandle(hwnd).WorkingArea;
+        double anchorLeft=micAnchor!=null?Left+micAnchor.TranslatePoint(new Point(0,0),this).X:Left;
+        menu.OpenAt(anchorLeft,screen.Bottom/dpiScale,screen.Left/dpiScale,screen.Right/dpiScale);
+    }
+    void MicMenuRowShared(StackPanel parent,string title,string subtitle,string id,bool selected,MicProbe probe,Func<float> readPeak){
+        var grid=new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(24)});
+        grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        grid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+
+        var check=new TextBlock{
+            Text=selected?"\uE73E":"",Foreground=Mint,FontFamily=new FontFamily("Segoe MDL2 Assets"),
+            FontSize=13,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center
+        };
+        Grid.SetColumn(check,0);grid.Children.Add(check);
+
+        var textStack=new StackPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(2,0,10,0)};
+        var titleBlock=new TextBlock{
+            Text=title,Foreground=selected?Mint:Pale,FontSize=13.5,FontWeight=FontWeights.SemiBold,
+            MaxWidth=215,TextTrimming=TextTrimming.CharacterEllipsis
+        };
+        textStack.Children.Add(titleBlock);
+        if(!string.IsNullOrEmpty(subtitle)){
+            textStack.Children.Add(new TextBlock{
+                Text=subtitle,Foreground=Paint("858D9F"),FontSize=11,
+                MaxWidth=215,TextTrimming=TextTrimming.CharacterEllipsis
+            });
+        }
+        Grid.SetColumn(textStack,1);grid.Children.Add(textStack);
+
+        var meterHost=new Grid{Width=66,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(6,0,6,0)};
+        var fill=new Border{Width=0,Height=7,CornerRadius=new CornerRadius(3.5),Background=Mint,HorizontalAlignment=HorizontalAlignment.Left};
+        var track=new Border{Width=66,Height=7,CornerRadius=new CornerRadius(3.5),Background=Paint("2A2F3B"),Child=fill};
+        var unavailable=new TextBlock{Text="Unavailable",Foreground=Coral,FontSize=10.5,HorizontalAlignment=HorizontalAlignment.Right,Visibility=Visibility.Collapsed};
+        meterHost.Children.Add(track);meterHost.Children.Add(unavailable);
+        Grid.SetColumn(meterHost,2);grid.Children.Add(meterHost);
+
+        double level=0;
+        meterUpdates.Add(()=>{
+            if(probe.Failed){
+                track.Visibility=Visibility.Collapsed;
+                unavailable.ToolTip=probe.Error??"Unavailable";
+                unavailable.Visibility=Visibility.Visible;
+                return;
+            }
+            double raw=AudioDevices.ToMeterLevel(readPeak());
+            level=Math.Max(raw,level*0.72);
+            if(level<0.01)level=0;
+            fill.Width=level*66.0;
+            fill.Background=level>0.9?Coral:Mint;
+        });
+
+        var b=new Border{
+            CornerRadius=new CornerRadius(9),Background=Brushes.Transparent,Child=grid,
+            MinHeight=string.IsNullOrEmpty(subtitle)?36:44,Padding=new Thickness(4,4,4,4),
+            Margin=new Thickness(2,1,2,1),Cursor=Cursors.Hand,
+            ToolTip=string.IsNullOrEmpty(subtitle)?title:title+" ("+subtitle+")"
+        };
+        b.MouseEnter+=(s,e)=>b.Background=Paint("373E4D");
+        b.MouseLeave+=(s,e)=>b.Background=Brushes.Transparent;
+        b.MouseLeftButtonUp+=(s,e)=>{
+            e.Handled=true;
+            micId=id;mic=true;
+            SaveSettings();CloseMenu();Build();
+        };
+        parent.Children.Add(b);
+    }
+    void SnapDelayMenu(){
+        bool was=openMenu=="snapDelay";CloseMenu();if(was)return;
+        openMenu="snapDelay";
+        var items=new StackPanel();menu=new DelayMenu(this,CloseMenu);StyleWindow(menu,items);
+        foreach(int value in new[]{1,3,5,10}){
+            string text=value==1?"1 second":value+" seconds";
+            Button("",text,text,()=>StartSnapDelay(value),null,Pale,items);
+        }
+        menu.Open(Forms.Screen.FromHandle(hwnd).WorkingArea.Bottom/dpiScale,235);
+    }
+    void Options(){
+        bool was=openMenu=="delay";CloseMenu();if(was)return;
+        openMenu="delay";
+        var items=new StackPanel();menu=new DelayMenu(this,CloseMenu);StyleWindow(menu,items);
+        foreach(int value in new[]{0,1,3,5,10}){
+            string text=value==0?"No delay":value==1?"1 second":value+" seconds";
+            Button(value==delay?"\uE73E":"",text,text,()=>{delay=value;SaveSettings();CloseMenu();Build();},null,value==delay?Mint:Pale,items);
+        }
+        menu.Open(Forms.Screen.FromHandle(hwnd).WorkingArea.Bottom/dpiScale,235);
+    }
+    void SettingRow(StackPanel parent,string title,string tip,Func<bool> get,Action<bool> set){
+        var grid=new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        grid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        var text=Label(title,Pale);
+        var knob=new Border{Width=14,Height=14,CornerRadius=new CornerRadius(7),VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(3,0,3,0)};
+        var track=new Border{Width=36,Height=20,CornerRadius=new CornerRadius(10),Child=knob,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(16,0,4,0)};
+        Grid.SetColumn(text,0);Grid.SetColumn(track,1);
+        grid.Children.Add(text);grid.Children.Add(track);
+        Action sync=()=>{
+            bool on=get();
+            text.Foreground=on?Brushes.White:Pale;
+            track.Background=on?Mint:Paint("393E49");
+            knob.Background=on?Dark:Pale;
+            knob.HorizontalAlignment=on?HorizontalAlignment.Right:HorizontalAlignment.Left;
+        };
+        sync();
+        var b=new Border{CornerRadius=new CornerRadius(9),Background=Brushes.Transparent,Child=grid,Height=38,Padding=new Thickness(4,0,6,0),Margin=new Thickness(2,1,2,1),Cursor=Cursors.Hand,ToolTip=tip};
+        b.MouseEnter+=(s,e)=>b.Background=Paint("373E4D");
+        b.MouseLeave+=(s,e)=>b.Background=Brushes.Transparent;
+        b.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;set(!get());sync();};
+        parent.Children.Add(b);
+    }
+    bool Pick(Forms.CommonDialog dialog){
+        dialogOpen=true;
+        try{return dialog.ShowDialog(this)==Forms.DialogResult.OK;}
+        finally{dialogOpen=false;}
+    }
+    void ChooseFolder(SaveLocationKind kind){
+        CloseMenu();
+        if(kind==SaveLocationKind.Custom){
+            using(var picker=new Forms.FolderBrowserDialog{Description="Save snaps and recordings in",SelectedPath=GetSaveFolder()}){
+                if(!Pick(picker))return;
+                customSaveFolder=picker.SelectedPath;
+            }
+        }
+        saveLocationKind=kind;Recorder.Folder=GetSaveFolder();
+        last=null;SaveSettings();
+    }
+    void ShortcutRow(StackPanel items){
+        var line=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(6,2,6,2)};
+        items.Children.Add(line);
+        line.Children.Add(Label("Capture shortcut",Pale));
+        var text=Label(ShortcutText,Mint,13);
+        var pill=new Border{Background=Paint("2A303E"),CornerRadius=new CornerRadius(10),Height=32,
+            Child=text,Cursor=Cursors.Hand,Margin=new Thickness(10,0,0,0)};
+        line.Children.Add(pill);
+        pill.MouseLeftButtonUp+=(s,e)=>{
+            e.Handled=true;
+            if(binding){binding=false;RestoreHotkey();text.Text=ShortcutText;return;}
+            binding=true;
+            UnregisterHotKey(hwnd,1);
+            menu.Focusable=true;menu.Activate();Keyboard.Focus(menu);
+            text.Text="Press keys…";
+        };
+        menu.PreviewKeyDown+=(s,e)=>{
+            if(!binding)return;
+            e.Handled=true;
+            var key=e.Key==Key.System?e.SystemKey:e.Key;
+            if(key==Key.Escape){binding=false;RestoreHotkey();text.Text=ShortcutText;return;}
+            if(key==Key.None||key==Key.DeadCharProcessed||key==Key.ImeProcessed||
+               key==Key.LeftCtrl||key==Key.RightCtrl||key==Key.LeftShift||key==Key.RightShift||
+               key==Key.LeftAlt||key==Key.RightAlt||key==Key.LWin||key==Key.RWin)return;
+            uint mods=0;
+            if(Keyboard.IsKeyDown(Key.LeftAlt)||Keyboard.IsKeyDown(Key.RightAlt))mods|=1;
+            if(Keyboard.IsKeyDown(Key.LeftCtrl)||Keyboard.IsKeyDown(Key.RightCtrl))mods|=2;
+            if(Keyboard.IsKeyDown(Key.LeftShift)||Keyboard.IsKeyDown(Key.RightShift))mods|=4;
+            if(Keyboard.IsKeyDown(Key.LWin)||Keyboard.IsKeyDown(Key.RWin))mods|=8;
+            uint vk=(uint)KeyInterop.VirtualKeyFromKey(key);
+            if(vk==0||(mods==0&&(key<Key.F1||key>Key.F12)))return;
+            binding=false;
+            if(mods==6&&(vk==0x50||vk==0x44)){
+                RestoreHotkey();
+                Warn(FormatHotkey(mods,vk)+" is reserved for SnipRec.");
+            }else if(!RebindHotkey(mods,vk))Warn(FormatHotkey(mods,vk)+" is already in use.");
+            text.Text=ShortcutText;
+        };
+    }
+    void UpdateStatus(string message){
+        updateStatus=message;
+        if(updateLabel!=null)updateLabel.Text=message;
+    }
+    async void CheckUpdates(){
+        if(updating)return;
+        updating=true;UpdateStatus("Checking…");
+        try{
+            var progress=new Progress<string>(UpdateStatus);
+            var result=await Updater.CheckAndApplyAsync(AppVersion,Forms.Application.ExecutablePath,progress);
+            UpdateStatus(result.Status);
+            if(result.Shutdown)Application.Current.Shutdown();
+        }catch(Exception e){UpdateStatus(e.Message);}
+        finally{updating=false;}
+    }
+    void Settings(){
+        bool was=openMenu=="settings";CloseMenu();if(was)return;
+        openMenu="settings";
+        var items=new StackPanel{MinWidth=230};menu=new DelayMenu(this,CloseMenu);StyleWindow(menu,items);
+        var header=Label("Settings",Pale,12);header.Margin=new Thickness(12,4,12,6);
+        items.Children.Add(header);
+        items.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,0,8,4)});
+        bool enabled;
+        string error;
+        if(!TryGetStartup(out enabled,out error))ErrorNote(items,"Could not read Windows startup: "+error);
+        else SettingRow(items,"Start with Windows","Launch SnipRec in the background when you sign in",GetStartup,SetStartup);
+        SettingRow(items,"Show in system tray","Show the SnipRec icon in the taskbar notification area",()=>showTray,on=>{showTray=on;if(tray!=null)tray.Visible=on;SaveSettings();});
+        ShortcutRow(items);
+        items.Children.Add(Label("Save folder",Mint,12));
+        foreach(var kind in new[]{SaveLocationKind.Snaps,SaveLocationKind.Downloads,SaveLocationKind.Custom}){
+            bool selected=kind==saveLocationKind;
+            string title=kind==SaveLocationKind.Snaps?"Snaps folder":kind==SaveLocationKind.Downloads?"Downloads":"Custom folder…";
+            string tip=kind==SaveLocationKind.Custom?customSaveFolder:Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),kind.ToString());
+            var item=Button(selected?"\uE73E":"",title,string.IsNullOrEmpty(tip)?title:tip,()=>ChooseFolder(kind),null,selected?Mint:Pale,items);
+            item.HorizontalAlignment=HorizontalAlignment.Left;
+            if(!selected)item.Margin=new Thickness(26,0,2,0);
+        }
+        items.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,4,8,4)});
+        var updates=new StackPanel{Orientation=Orientation.Horizontal};
+        updates.Children.Add(Label("Version "+AppVersion,Pale,12));
+        var status=updateLabel=Label(updateStatus,Mint,13);
+        status.MaxWidth=210;status.TextWrapping=TextWrapping.Wrap;
+        var check=new Border{Background=Paint("1D3938"),CornerRadius=new CornerRadius(9),MinHeight=34,Child=status,Cursor=Cursors.Hand};
+        check.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;CheckUpdates();};
+        updates.Children.Add(check);items.Children.Add(updates);
+        var screen=Forms.Screen.FromHandle(hwnd).WorkingArea;
+        menu.OpenAt(Left+ActualWidth-360,screen.Bottom/dpiScale,screen.Left/dpiScale,screen.Right/dpiScale);
+    }
+    void ModePill(){
+        var group=new StackPanel{Orientation=Orientation.Horizontal};
+        foreach(var next in new[]{CaptureMode.Snap,CaptureMode.Record}){
+            bool selected=next==mode;
+            var b=Button("",next.ToString(),next+" · "+ShortcutText,()=>SwitchMode(next),selected?Paint("364451"):null,selected?Mint:Pale,group);
+            b.Height=32;b.CornerRadius=new CornerRadius(12);
+        }
+        row.Children.Add(new Border{Background=Paint("0F1219"),CornerRadius=new CornerRadius(15),Padding=new Thickness(2),
+            VerticalAlignment=VerticalAlignment.Center,Child=group,Margin=new Thickness(0,0,5,0)});
+    }
+    void Swatch(string name,Color color,bool custom=false){
+        bool selected=!eraserMode&&customSelected==custom&&penColor==color;
+        var dot=new Border{Background=new SolidColorBrush(color),Width=21,Height=21,CornerRadius=new CornerRadius(11),
+            BorderThickness=new Thickness(1),BorderBrush=Paint("88909F")};
+        if(custom)dot.Child=new TextBlock{Text="+",Foreground=color.R+color.G+color.B>390?Dark:Brushes.White,
+            HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,FontWeight=FontWeights.Bold};
+        var ring=new Border{Width=31,Height=31,CornerRadius=new CornerRadius(16),BorderThickness=new Thickness(2),
+            BorderBrush=selected?Mint:Brushes.Transparent,Background=Brushes.Transparent,Child=dot,
+            Margin=new Thickness(2,0,2,0),Cursor=Cursors.Hand,ToolTip=custom?"Custom · Click again to choose a color":name};
+        ring.MouseLeftButtonUp+=(s,e)=>{
+            e.Handled=true;
+            if(custom&&selected){
+                using(var picker=new Forms.ColorDialog{FullOpen=true,Color=System.Drawing.Color.FromArgb(color.R,color.G,color.B)}){
+                    if(!Pick(picker))return;
+                    color=customColor=Color.FromRgb(picker.Color.R,picker.Color.G,picker.Color.B);
+                }
+            }
+            customSelected=custom;penColor=color;
+            if(sel!=null)sel.PenColor=color;
+            if(liveInk!=null)liveInk.SetColor(color);
+            eraserMode=false;SyncInkTool();
+            Build();
+        };
+        row.Children.Add(ring);
+    }
+    void ToggleEraser(){
+        eraserMode=!eraserMode;
+        if(!Choosing&&liveInk!=null&&eraserMode&&!liveInk.Drawing)liveInk.SetDrawing(true);
+        SyncInkTool();Build();
+    }
+    void SyncInkTool(){
+        if(sel!=null){sel.EraserMode=eraserMode;sel.PenShape=penShape;}
+        if(liveInk!=null){liveInk.SetErasing(eraserMode);liveInk.SetShape(penShape);}
+    }
+    void SelectShape(InkShape shape){
+        CloseMenu();
+        penShape=shape;eraserMode=false;
+        SyncInkTool();
+        if(!Choosing&&liveInk!=null&&!liveInk.Drawing)liveInk.SetDrawing(true);
+        Build();
+    }
+    void ShapesMenu(){
+        bool was=openMenu=="shapes";CloseMenu();if(was)return;
+        openMenu="shapes";
+        var items=new StackPanel();menu=new DelayMenu(this,CloseMenu);StyleWindow(menu,items);
+        foreach(InkShape shape in Enum.GetValues(typeof(InkShape))){
+            bool selected=shape==penShape;
+            string title=shape==InkShape.Freehand?"Freehand (Pen)":shape.ToString();
+            Button(selected?"\uE73E":"",title,title,()=>SelectShape(shape),null,selected?Mint:Pale,items);
+        }
+        var screen=Forms.Screen.FromHandle(hwnd).WorkingArea;
+        double x=Left+shapesButton.TranslatePoint(new Point(),this).X;
+        menu.OpenAt(x,screen.Bottom/dpiScale,screen.Left/dpiScale,screen.Right/dpiScale);
+    }
+    void InkTools(){
+        Swatch("Red",Color.FromRgb(255,69,84));Swatch("Blue",Color.FromRgb(59,130,246));
+        Swatch("Black",Color.FromRgb(20,22,27));Swatch("Custom",customColor,true);
+        bool armed=!eraserMode&&penShape!=InkShape.Freehand;
+        shapesButton=Button("",(armed?penShape.ToString():"Shapes")+" \u25BE","Shapes · Hold Shift to constrain",ShapesMenu,
+            armed?Paint("1D3938"):null,armed?Mint:Pale);
+        Button("\uE75C","","Erase lines",ToggleEraser,eraserMode?Paint("1D3938"):null,eraserMode?Mint:Pale);
+        undoButton=Button("\uE7A7","",Choosing?"Undo · Ctrl+Z":"Undo",()=>{if(Choosing)UndoSnap();else liveInk.Undo();});
+        clearButton=Button("\uE74D","","Clear",()=>{if(Choosing)sel.ClearStrokes();else liveInk.Clear();});
+        RefreshInk();
+    }
+    void RefreshInk(){
+        bool enabled=Choosing?sel!=null&&sel.HasStrokes:liveInk!=null&&liveInk.HasStrokes;
+        foreach(var b in new[]{undoButton,clearButton})if(b!=null){b.IsEnabled=enabled;b.Opacity=enabled?1:0.4;}
+    }
+    void ToggleDraw(){
+        if(liveInk==null||(state!=AppState.Live&&state!=AppState.Paused))return;
+        liveInk.SetDrawing(!liveInk.Drawing);Build();
+    }
+    void SnapOptions(){
+        Button("pointer","","Show pointer"+(snapCursor?" on":" off"),ToggleSnapCursor,
+            snapCursor?Paint("1D3938"):null,snapCursor?Mint:Pale);
+        Button("\uE916","Delay  \u25BE","Delayed snap",SnapDelayMenu);
+    }
+    void ToggleSnapCursor(){
+        snapCursor=!snapCursor;SaveSettings();
+        if(sel!=null&&frozen!=null)sel.SetBackdrop(frozen.GetBitmapSource(snapCursor));
+        Build();
+        if(state==AppState.Ready&&mode==CaptureMode.Snap)CopySnapToClipboard();
+    }
+    void Build(){
+        row.Children.Clear();
+        micAnchor=null;micBarFill=null;
+        if(Choosing){
+            ModePill();
+            if(state==AppState.Selecting){
+                row.Children.Add(Label("SnipRec",Mint,16));Divider();
+                row.Children.Add(Label("Drag to select an area",Brushes.White));
+                if(mode==CaptureMode.Snap){Divider();SnapOptions();}
+            }else if(mode==CaptureMode.Snap){
+                Button("\uE74E","Save","Save PNG · Enter / Ctrl+S",SaveSnap,Mint,Dark);
+                dimensions=Label("",Pale,12);row.Children.Add(dimensions);Divider();
+                InkTools();Divider();SnapOptions();Divider();
+            }else{
+                Button("\uE7C8","Record","Start recording  ·  Enter",Countdown,Coral,Dark);
+                dimensions=Label("",Pale,12);row.Children.Add(dimensions);Divider();
+                Toggle(system?"\uE767":"\uE74F","System audio",system,()=>system=!system);
+                MicControl();
+                Toggle("pointer","Show pointer",cursor,()=>cursor=!cursor);
+                Button("",fps+" fps","Switch frame rate",()=>{fps=90-fps;SaveSettings();Build();});
+                Button("\uE916",(delay==0?"Off":delay+"s")+"  ▾","Recording delay",Options);
+                Divider();
+            }
+            Button("folder","","Open save folder",Open);Button("\uE713","","Settings",Settings);Button("\uE711","","Cancel  ·  Esc",Cancel);
+        }else{
+            time=Label("",Brushes.White,15);row.Children.Add(time);
+            if(state==AppState.Delay)Button("\uE711","Cancel","Cancel countdown",Cancel);
+            if(state==AppState.Live||state==AppState.Paused){
+                bool live=state==AppState.Live;
+                Button(live?"\uE769":"\uE768",live?"Pause":"Resume","Ctrl + Shift + P",Pause,null,Mint);
+                Button("\uE71A","Stop","Save  ·  "+ShortcutText,Stop,Coral,Dark);Divider();
+                bool drawing=liveInk.Drawing;
+                Button("\uE70F","Draw","Ctrl + Shift + D",ToggleDraw,drawing?Mint:null,drawing?Dark:Pale);
+                InkTools();
+            }
+            UpdateTime();
+        }
+        Place();
+        SyncBarProbe();
+    }
+    void UpdateBox(){
+        if(sel==null || (!Choosing && state!=AppState.Paused))return;
+        captureBox=sel.box;
+        if(Choosing)state=captureBox.IsEmpty?AppState.Selecting:AppState.Ready;
+        else UpdateRecordingGuide();
+        if(sel.IsDragging){HideCopyToast();Hide();return;}
+        if(Choosing){
+            sel.SnapDrawMode=mode==CaptureMode.Snap&&!captureBox.IsEmpty;
+        }
+        Build();
+        if(Choosing&&sel.SnapDrawMode)CopySnapToClipboard();
+    }
+    void Place(){
+        var r=state==AppState.Delay&&mode==CaptureMode.Snap?R.Empty:captureBox;
+        if(state==AppState.Ready)dimensions.Text=r.Width+" × "+r.Height;
+        double k=dpiScale;
+        var screen=(r.IsEmpty?Forms.Screen.FromPoint(Forms.Cursor.Position):Forms.Screen.FromRectangle(r)).WorkingArea;
+        var content=(UIElement)Content;
+        content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+        double w=content.DesiredSize.Width,h=content.DesiredSize.Height;
+        double x=(r.IsEmpty?screen.Left+screen.Width/2:r.Left+r.Width/2)/k-w/2;
+        double left=Math.Max(screen.Left/k,Math.Min(x,screen.Right/k-w));
+        double y=r.IsEmpty?screen.Top/k+40:r.Bottom/k+12;
+        if(y+h>screen.Bottom/k)y=r.Top/k-h-12;
+        if(y<screen.Top/k){
+            y=screen.Bottom/k-h-12;
+            if(state==AppState.Ready&&mode==CaptureMode.Record&&!excluded){
+                var hint=Label(ShortcutText+" to stop",Mint,12);
+                row.Children.Add(hint);
+                content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+                w=content.DesiredSize.Width;
+                left=Math.Max(screen.Left/k,Math.Min((r.Left+r.Width/2)/k-w/2,screen.Right/k-w));
+            }
+        }
+        if((state==AppState.Live||state==AppState.Saving)&&!excluded&&r.IntersectsWith(new R((int)(left*k),(int)(y*k),(int)(w*k),(int)(h*k)))){Hide();return;}
+        Left=left;Top=y;
+        if(!IsVisible)Show();
+        if(Choosing)RaiseBar();
+        UpdateLayout();
+    }
+    void StartSnapDelay(int seconds){
+        if(!Choosing||mode!=CaptureMode.Snap||(sel!=null&&sel.IsDragging))return;
+        CloseMenu();HideCopyToast();CloseSelection();ReleaseFrozen();
+        state=AppState.Delay;until=DateTime.UtcNow.AddSeconds(seconds);
+        Hide();ShowActivated=false;
+        Build();
+    }
+    void FinishSnapDelay(){
+        if(state!=AppState.Delay||mode!=CaptureMode.Snap)return;
+        Hide();
+        try{DwmFlush();frozen=capture();}catch(Exception e){Fail(e);return;}
+        ShowActivated=true;
+        bool hasBox=!captureBox.IsEmpty;
+        state=hasBox?AppState.Ready:AppState.Selecting;
+        ShowSelection(hasBox?SelectionMode.Adjust:SelectionMode.Select);
+        sel.SnapDrawMode=hasBox;
+        sel.Activate();Build();
+        if(hasBox)CopySnapToClipboard();
+    }
+    void Countdown(){
+        if(state!=AppState.Ready||mode!=CaptureMode.Record||sel.IsDragging)return;
+        if(updating){Notify("Wait for the update check to finish before recording.");return;}
+        CloseMenu();StopBarProbe();state=AppState.Delay;CloseSelection();until=DateTime.UtcNow.AddSeconds(delay);Build();Activate();
+    }
+    void ConfirmSelection(){
+        if(state==AppState.Paused)ResumeSegment();
+        else if(Choosing){if(mode==CaptureMode.Snap)SaveSnap();else Countdown();}
+    }
+    void UpdateTime(){
+        if(state==AppState.Delay&&mode==CaptureMode.Snap)time.Text="Snap in "+Math.Max(1,Math.Ceiling((until-DateTime.UtcNow).TotalSeconds))+"s";
+        else if(state==AppState.Delay&&delay==0)time.Text="Starting…";else if(state==AppState.Delay)time.Text="Starting in "+Math.Max(1,Math.Ceiling((until-DateTime.UtcNow).TotalSeconds))+"s";
+        else if(state==AppState.Live||state==AppState.Paused)time.Text=(state==AppState.Live?"●  ":"Paused  ")+rec.Elapsed.ToString(@"hh\:mm\:ss");
+        else if(state==AppState.Saving)time.Text="Saving…";
+    }
+    void Tick(){
+        if(state==AppState.Delay&&DateTime.UtcNow>=until){
+            if(mode==CaptureMode.Snap)FinishSnapDelay();
+            else StartSession();
+            return;
+        }
+        if(state==AppState.Live&&rec.Exited){Stop();return;}
+        if(state==AppState.Live||state==AppState.Delay)UpdateTime();
+    }
+    void StartSession(){
+        if(state!=AppState.Delay)return;
+        try{
+            rec=new Recorder();
+            liveInk=new LiveInkOverlay{inkChanged=RefreshInk};
+            liveInk.SetColor(penColor);
+            SyncInkTool();
+            liveInk.SetBox(captureBox,dpiScale);
+            // Keep the toolbar above the drawing surface even for full-screen recordings.
+            Hide();liveInk.Show();
+            grip=new RecordingGrip(BeginMove,PreviewMove,box=>{if(move!=null)move.Drop.TrySetResult(box);});
+            outline=new RecordingOutline(captureBox);
+            outline.Show();
+            grip.MoveTo(captureBox);
+            StartSegment();
+        }catch(Exception e){Fail(e);}
+    }
+    void ResumeSegment(){
+        if(state!=AppState.Paused)return;
+        try{
+            CloseSelection();
+            StartSegment();
+        }catch(Exception e){Fail(e);}
+    }
+    void StartSegment(){
+        state=AppState.Live;
+        Build();
+        string tip="SnipRec · Recording · "+ShortcutText+" to stop";
+        tray.Text=tip.Length<=63?tip:"Recording · "+ShortcutText;
+        pendingProbeDisposals.RemoveAll(t=>t.IsCompleted);
+        if(pendingProbeDisposals.Count>0)Task.WaitAll(pendingProbeDisposals.ToArray(),500);
+        rec.Start(captureBox,fps,cursor,system,mic,micId);
+        if(rec.StartWarning!=null)Warn(rec.StartWarning);
+    }
+    async void Pause(){
+        if(state==AppState.Moving){move.TogglePause();return;}
+        if(state==AppState.Paused){ResumeSegment();return;}
+        if(state!=AppState.Live)return;
+        state=AppState.Pausing;
+        try{await Task.Run(()=>rec.End());ShowPaused();}catch(Exception e){Fail(e);}
+    }
+    async void Stop(){
+        if(state==AppState.Moving){
+            move.RequestStop();
+            grip.FinishDrag();
+            return;
+        }
+        bool live=state==AppState.Live;
+        if(!live&&state!=AppState.Paused)return;
+        CloseSelection();
+        CloseOutline();
+        state=AppState.Saving;if(IsVisible){Build();row.IsEnabled=false;}
+        try{
+            last=await Task.Run(()=>{if(live)rec.End();return rec.Save();});
+            string warning=rec.CleanupWarning;
+            Reset();
+            if(warning!=null)Warn(warning);
+            else Notify("Saved to "+Path.GetFileName(Recorder.Folder)+". Click to show the MP4.");
+        }catch(Exception e){Fail(e);}
+    }
+    void ShowPaused(){
+        state=AppState.Paused;
+        tray.Text="SnipRec · Paused";
+        ShowSelection(SelectionMode.PausedHandles);
+        Build();
+    }
+    void UpdateRecordingGuide(){
+        liveInk.SetBox(captureBox,dpiScale);
+        outline.SetBox(captureBox);
+        grip.MoveTo(captureBox);
+    }
+    bool BeginMove(){
+        if(state!=AppState.Live&&state!=AppState.Paused)return false;
+        move=new MoveSession(captureBox,state==AppState.Live);
+        state=AppState.Moving;
+        Hide();
+        FinishMove(move);
+        return true;
+    }
+    void PreviewMove(R box){
+        move.Target=box;
+        if(move.Phase==MovePhase.Previewing)SetCapturePosition(box);
+    }
+    void SetCapturePosition(R box){
+        if(captureBox==box)return;
+        captureBox=box;
+        if(sel!=null)sel.SetMode(SelectionMode.PausedHandles,box);
+        UpdateRecordingGuide();
+    }
+    async void FinishMove(MoveSession session){
+        try{
+            // End desktop capture before the moving guide can cross the old frame.
+            if(session.Phase==MovePhase.StoppingSegment)await Task.Run(()=>rec.End());
+            session.BeginPreview();
+            SetCapturePosition(session.Target);
+            SetCapturePosition(await session.Drop.Task);
+            move=null;
+            state=AppState.Paused;
+            if(session.AfterMove==PostMoveAction.Stop)Stop();
+            else if(session.AfterMove==PostMoveAction.Resume)ResumeSegment();
+            else ShowPaused();
+        }catch(Exception e){Fail(e);}
+    }
+    void CloseOutline(){
+        if(liveInk!=null){liveInk.inkChanged=null;liveInk.Close();liveInk=null;}
+        if(grip!=null){grip.Dispose();grip=null;}
+        if(outline!=null){outline.Dispose();outline=null;}
+    }
+    void Reset(){
+        ShowActivated=true;eraserMode=false;
+        CloseMenu();
+        StopBarProbe();
+        CloseOutline();
+        CloseSelection();
+        ReleaseFrozen();
+        move=null;rec=null;captureBox=R.Empty;
+        row.IsEnabled=true;UpdateTray();state=AppState.Idle;
+        Hide();
+    }
+    void Fail(Exception e){
+        string message=e.Message+(rec==null?"":"\n\nSession folder\n"+rec.dir);
+        Reset();MessageBox.Show(message,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning);
+    }
+}

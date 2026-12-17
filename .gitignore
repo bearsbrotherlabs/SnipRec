@@ -1,0 +1,18 @@
+# Build outputs & test executables
+*.exe
+*.pdb
+
+# Generated test artifacts & logs
+test-output/
+bench-output/
+test.log
+menu-test.log
+bar.png
+menu.png
+*.wav
+*.mkv
+*.mp4
+
+# Local session notes & one-off QA captures
+handoff.md
+qa/evidence/
