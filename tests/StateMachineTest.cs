@@ -673,6 +673,8 @@ class StateMachineTest {
                 try{Updater.CleanupOld(exe);throw new Exception("ignored locked executable");}
                 catch(IOException){Check(File.Exists(exe+".old"),"locked old executable");}
             }
+            string ff=Recorder.FindFfmpeg();
+            Check(ff==null||File.Exists(ff),"FindFfmpeg returns null or existing exe");
         }finally{Recorder.Folder=folder;Directory.Delete(recorder.dir,true);}
     }
     [STAThread] static int Main(){

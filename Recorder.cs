@@ -231,11 +231,44 @@ class Recorder {
             catch(UnauthorizedAccessException ex){Trace.WriteLine(ex);}
         }
     }
+    static string ffmpegPath;
+    // Looks next to SnipRec, on the live Machine/User PATH (so a fresh install counts without a restart),
+    // and in winget's Links and Gyan.FFmpeg package folders (per-user and machine-wide).
+    public static string FindFfmpeg(){
+        if(ffmpegPath!=null&&File.Exists(ffmpegPath))return ffmpegPath;
+        ffmpegPath=null;
+        var dirs=new List<string>{AppDomain.CurrentDomain.BaseDirectory};
+        foreach(var scope in new[]{EnvironmentVariableTarget.Process,EnvironmentVariableTarget.User,EnvironmentVariableTarget.Machine}){
+            string path=null;
+            try{path=Environment.GetEnvironmentVariable("PATH",scope);}catch(System.Security.SecurityException){}
+            if(path!=null)dirs.AddRange(path.Split(';'));
+        }
+        var roots=new[]{
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Microsoft\WinGet"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"WinGet")
+        };
+        foreach(var root in roots)dirs.Add(Path.Combine(root,"Links"));
+        foreach(var dir in dirs){
+            string d=Environment.ExpandEnvironmentVariables(dir.Trim().Trim('"'));
+            if(d.Length==0)continue;
+            try{string exe=Path.Combine(d,"ffmpeg.exe");if(File.Exists(exe))return ffmpegPath=exe;}
+            catch(ArgumentException){}
+        }
+        foreach(var root in roots){
+            try{
+                string packages=Path.Combine(root,"Packages");
+                if(!Directory.Exists(packages))continue;
+                foreach(var pkg in Directory.GetDirectories(packages,"Gyan.FFmpeg*"))
+                    foreach(var exe in Directory.GetFiles(pkg,"ffmpeg.exe",SearchOption.AllDirectories))return ffmpegPath=exe;
+            }catch(IOException){}catch(UnauthorizedAccessException){}
+        }
+        return null;
+    }
     class EncoderProcess:Process {
         public readonly Queue<string> Tail=new Queue<string>();
     }
     EncoderProcess Run(string args,Action<string> observe=null){
-        var info=new ProcessStartInfo("ffmpeg.exe","-hide_banner -nostats -loglevel "+((observe!=null)?"info ":"error ")+args){
+        var info=new ProcessStartInfo(FindFfmpeg()??"ffmpeg.exe","-hide_banner -nostats -loglevel "+((observe!=null)?"info ":"error ")+args){
             WorkingDirectory=dir,UseShellExecute=false,CreateNoWindow=true,
             RedirectStandardInput=true,RedirectStandardError=true
         };
@@ -244,7 +277,7 @@ class Recorder {
         catch(System.ComponentModel.Win32Exception ex){
             p.Dispose();
             if(ex.NativeErrorCode!=2 && ex.NativeErrorCode!=3)throw;
-            throw new FileNotFoundException("SnipRec could not find ffmpeg.exe. Install FFmpeg or add its bin folder to PATH, then restart SnipRec.",ex);
+            throw new FileNotFoundException("SnipRec could not find ffmpeg.exe. Press Record again to install it, or add FFmpeg's bin folder to PATH.",ex);
         }
         p.ErrorDataReceived+=(s,e)=>{
             if(observe!=null)observe(e.Data);

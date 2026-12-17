@@ -4,7 +4,7 @@
 <h1 align="center">SnipRec</h1>
 <p align="center"><strong>Lightweight Windows screenshot &amp; screen recorder with instant annotations.</strong></p>
 <p align="center">
-  <a href="https://github.com/bearsbrotherlabs/SnipRec/releases/latest"><img alt="Release v0.96" src="https://img.shields.io/badge/Release-v0.96-68E6C3?style=flat-square"></a>
+  <a href="https://github.com/bearsbrotherlabs/SnipRec/releases/latest"><img alt="Release v0.97" src="https://img.shields.io/badge/Release-v0.97-68E6C3?style=flat-square"></a>
   <img alt="Platform Windows 10/11 x64" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-3578D4?style=flat-square">
   <a href="LICENSE"><img alt="License Apache 2.0" src="https://img.shields.io/badge/License-Apache%202.0-58657A?style=flat-square"></a>
 </p>
@@ -17,7 +17,7 @@
 - **Region recording at 30 or 60 fps.** Drag the mint grip to move the frame mid-recording. Pause to resize with the handles, then resume. SnipRec combines the segments into one MP4 and pads smaller segments to fit.
 - **Annotations in Snap and live video.** Draw freehand, drag an arrow from tail to tip, or outline a box or circle. Hold `Shift` to constrain shapes. Choose red, blue, black or a custom color, then erase individual strokes, undo or clear all.
 - **System audio and microphone.** Record desktop sound through WASAPI loopback. Use the mic picker’s live level meters to check your input before recording.
-- **Lightweight, with one-click updates.** A single native Windows executable built on .NET Framework 4.8 runs alongside NAudio. Customize the global capture shortcut in Settings and choose **Check for updates** to update from GitHub Releases. No background telemetry.
+- **Lightweight, single-file, with one-click updates.** A single native Windows executable built on .NET Framework 4.8 with NAudio embedded inside. Customize the global capture shortcut in Settings and choose **Check for updates** to update from GitHub Releases. No background telemetry.
 
 For video, SnipRec first tries zero-copy GPU capture with `ddagrab` + `h264_nvenc`. It falls back to `ddagrab` + `libx264`, then `gdigrab` + `libx264`.
 
@@ -37,9 +37,9 @@ Pick a drawing tool in **Shapes**. Open **Settings** to change the capture short
 
 **Windows 10 or 11 x64** · .NET Framework 4.8
 
-1. Download `SnipRec.exe` and `NAudio.dll` from the [latest release](https://github.com/bearsbrotherlabs/SnipRec/releases/latest). Keep both files in the same folder.
-2. For video recording, install FFmpeg with `gdigrab` and `libx264` support. Add the folder containing `ffmpeg.exe` to `PATH`. **Snap works without FFmpeg.**
-3. Launch `SnipRec.exe`, drag to select a region and choose **Snap** or **Record**. Press `Enter` to save the PNG or start recording.
+1. Download `SnipRec.exe` from the [latest release](https://github.com/bearsbrotherlabs/SnipRec/releases/latest). No extra DLLs or installer required.
+2. Launch `SnipRec.exe`, drag to select a region and choose **Snap** or **Record**. Press `Enter` to save the PNG or start recording.
+3. **Snap works out of the box.** Video recording uses FFmpeg: if `ffmpeg.exe` isn't already installed, SnipRec offers a one-click `winget` install the first time you hit **Record**.
 
 ## Keyboard shortcuts
 

@@ -237,7 +237,7 @@ class Bar:Window,Forms.IWin32Window {
     ColorPickerPopover picker;
     Border customRing;
     bool dismissingPicker;
-    public const string AppVersion="0.96";
+    public const string AppVersion="0.97";
     IntPtr Forms.IWin32Window.Handle {get{return hwnd;}}
     CaptureMode mode;
     FrozenScreen frozen;
@@ -330,7 +330,9 @@ class Bar:Window,Forms.IWin32Window {
         if(copyToast!=null&&copyToast.IsVisible)SetWindowPos(new WindowInteropHelper(copyToast).Handle,top,0,0,0,0,flags);
         if(picker!=null&&picker.IsVisible)SetWindowPos(new WindowInteropHelper(picker).Handle,top,0,0,0,0,flags);
     }
-    [STAThread] static void Main(){
+    // Called from Program.Main once the embedded NAudio resolver is in place.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    internal static void Run(){
         try{Updater.WaitForPrevious();}
         catch(TimeoutException ex){MessageBox.Show(ex.Message,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning);return;}
         string cleanupError=null;
@@ -608,6 +610,40 @@ class Bar:Window,Forms.IWin32Window {
         copyTimer.Stop();copyTimer.Start();
     }
     void CopyAndDismiss(){if(CopySnapToClipboard())Reset();}
+    bool installingFfmpeg;
+    // True when recording can go ahead. Otherwise offers a one-time winget install of FFmpeg,
+    // but only when no ffmpeg.exe exists anywhere SnipRec can find it (PATH, winget folders, next to the exe).
+    bool EnsureFfmpeg(){
+        if(Recorder.FindFfmpeg()!=null)return true;
+        if(installingFfmpeg){Notify("FFmpeg is still installing. Try again when it finishes.");return false;}
+        string winget=FindWinget();
+        dialogOpen=true;
+        try{
+            if(winget==null){
+                MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet, and Windows Package Manager (winget) wasn't found to install it automatically.\n\nInstall FFmpeg from ffmpeg.org and add it to PATH, then try again. Snaps work without it.","SnipRec",MessageBoxButton.OK,MessageBoxImage.Information);
+                return false;
+            }
+            var answer=MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet.\n\nInstall it now? A window will open and show the progress (about 100 MB). Snaps work without it.","SnipRec",MessageBoxButton.YesNo,MessageBoxImage.Question);
+            if(answer!=MessageBoxResult.Yes)return false;
+        }finally{dialogOpen=false;}
+        Cancel(); // get the full-screen selection out of the way so the install window is visible
+        InstallFfmpeg(winget);
+        return false;
+    }
+    async void InstallFfmpeg(string winget){
+        installingFfmpeg=true;
+        try{
+            var info=new ProcessStartInfo(winget,"install --id Gyan.FFmpeg --exact --source winget --accept-package-agreements --accept-source-agreements"){UseShellExecute=false};
+            using(var p=Process.Start(info))await Task.Run(()=>p.WaitForExit());
+        }catch(Exception e){installingFfmpeg=false;Warn("Could not start the FFmpeg install: "+e.Message);return;}
+        installingFfmpeg=false;
+        if(Recorder.FindFfmpeg()!=null)Notify("FFmpeg is installed. You can record video now.");
+        else Warn("FFmpeg didn't finish installing. Try recording again to retry, or install it from ffmpeg.org.");
+    }
+    static string FindWinget(){
+        string alias=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Microsoft\WindowsApps\winget.exe");
+        return System.IO.File.Exists(alias)?alias:null;
+    }
     // Click outside the box: leave with the marked-up snap still on the clipboard.
     void DismissSnap(){
         if(sel==null||state!=AppState.Ready||mode!=CaptureMode.Snap)return;
@@ -1266,6 +1302,7 @@ class Bar:Window,Forms.IWin32Window {
     void Countdown(){
         if(state!=AppState.Ready||mode!=CaptureMode.Record||sel.IsDragging)return;
         if(updating){Notify("Wait for the update check to finish before recording.");return;}
+        if(!EnsureFfmpeg())return;
         CloseMenu();StopBarProbe();state=AppState.Delay;CloseSelection();until=DateTime.UtcNow.AddSeconds(delay);Build();Activate();
     }
     void ConfirmSelection(){
