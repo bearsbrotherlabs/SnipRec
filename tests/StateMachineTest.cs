@@ -201,30 +201,36 @@ class StateMachineTest {
         try{
             ink.SetBox(box,2);ink.Show();
             var h=new System.Windows.Interop.WindowInteropHelper(ink).Handle;
-            Check(!ink.Drawing&&!ink.HasStrokes&&ink.Width==60&&(GetWindowLong(h,-20)&0x20)!=0,"click through");
-            ink.SetDrawing(true);
+            Check(!ink.Tool.Active&&!ink.HasStrokes&&ink.Width==60&&(GetWindowLong(h,-20)&0x20)!=0,"click through");
+            ink.SetTool(new InkToolState(InkInteraction.Draw,InkShape.Freehand));
             Check((GetWindowLong(h,-20)&0x20)==0,"drawing intercepts clicks");
             var list=Get<System.Collections.Generic.List<InkStroke>>(ink,"strokes");
             list.Add(stroke);list.Add(dot);
             int changes=0;
             ink.inkChanged=()=>changes++;
-            ink.SetShape(InkShape.Circle);
+            ink.SetTool(new InkToolState(InkInteraction.Draw,InkShape.Circle));
             var tiny=new InkStroke{Shape=InkShape.Circle};
             Set(ink,"current",tiny);list.Add(tiny);
             Call(ink,"Append",new Point(10,10));Call(ink,"Append",new Point(10.5,10));LoseCapture(ink);
             Check(ink.Cursor==Cursors.Cross&&list.Count==2&&changes==0,"live tiny shape discarded");
-            ink.SetErasing(true);
+            ink.SetTool(ink.Tool.With(InkInteraction.Erase));
             Call(ink,"StartErase",new Point(12.5,5));
             Check(ink.Cursor==Cursors.Cross&&list.Count==1&&list[0]==dot&&changes==0,"live erase only hit stroke");
             LoseCapture(ink);
             Check(changes==1,"live erase notifies on release");
-            ink.SetErasing(false);list.Add(stroke);ink.SetDrawing(false);
+            list.Add(stroke);ink.SetTool(ink.Tool.With(InkInteraction.PassThrough));
             Check(ink.HasStrokes&&(GetWindowLong(h,-20)&0x20)!=0,"visible passive ink");
             ink.Undo();Check(list.Count==1,"live undo");
             ink.Clear();Check(!ink.HasStrokes,"live clear");
         }finally{ink.Close();}
     }
-    static System.Windows.Media.Imaging.BitmapSource ReadClipboard(){
+    static void WaitClipboard(Bar bar){
+        var copier=Get<ClipboardCopier>(bar,"clipboard");
+        var limit=DateTime.UtcNow.AddSeconds(2);
+        while(copier.State!=ClipboardCopyState.Idle&&DateTime.UtcNow<limit){Pump();Thread.Sleep(15);}
+    }
+    static System.Windows.Media.Imaging.BitmapSource ReadClipboard(Bar bar){
+        WaitClipboard(bar);
         for(int i=0;;i++){
             try{return Clipboard.GetImage();}
             catch(System.Runtime.InteropServices.COMException){if(i>=9)throw;Forms.Application.DoEvents();Thread.Sleep(35);}
@@ -330,6 +336,179 @@ class StateMachineTest {
         }
         throw new Exception("Missing swatch "+name);
     }
+    static T Prop<T>(object obj,string name){
+        return (T)obj.GetType().GetProperty(name,Fields|BindingFlags.Public).GetValue(obj,null);
+    }
+    static System.Windows.Media.Imaging.BitmapSource Pixel(){
+        return System.Windows.Media.Imaging.BitmapSource.Create(1,1,96,96,System.Windows.Media.PixelFormats.Bgr32,null,new byte[4],4);
+    }
+    static void ClipboardStates(){
+        int busy=0,writes=0;
+        System.Windows.Media.Imaging.BitmapSource last=null,a=Pixel(),b=Pixel(),c=Pixel();
+        Action during=null;
+        var copier=new ClipboardCopier(image=>{
+            writes++;
+            if(during!=null){var run=during;during=null;run();}
+            if(busy>0){busy--;throw new System.Runtime.InteropServices.COMException("busy");}
+            last=image;
+        });
+        var log=new System.Collections.Generic.List<string>();
+        Func<string,Action<Exception>> done=name=>(error=>log.Add(name+(error==null?"":":"+error.Message)));
+        copier.Copy(a,done("a"));
+        Check(copier.State==ClipboardCopyState.Idle&&last==a&&log.Count==1,"free clipboard copies synchronously");
+        busy=1;copier.Copy(a,done("old"));
+        Check(copier.State==ClipboardCopyState.Copying&&log.Count==1,"busy clipboard waits without blocking");
+        copier.Copy(b,done("mid"));copier.Copy(c,done("new"));
+        Check(copier.State==ClipboardCopyState.CopyPending,"newer copy pends");
+        Call(copier,"Attempt");
+        Check(copier.State==ClipboardCopyState.Idle&&last==c&&string.Join(",",log)=="a,new","only newest copy lands and reports");
+        log.Clear();
+        during=()=>copier.Copy(b,done("nested"));
+        copier.Copy(a,done("outer"));
+        Check(last==b&&string.Join(",",log)=="nested"&&copier.State==ClipboardCopyState.Idle,"re-entrant copy wins");
+        log.Clear();writes=0;busy=100;
+        copier.Copy(a,done("a"));
+        for(int i=0;i<20;i++)Call(copier,"Attempt");
+        Check(writes==8&&string.Join(",",log)=="a:busy"&&copier.State==ClipboardCopyState.Idle,"gives up once after eight attempts");
+        log.Clear();busy=1;
+        copier.Copy(c,done("timer"));
+        var limit=DateTime.UtcNow.AddSeconds(5);
+        while(log.Count==0&&DateTime.UtcNow<limit)Pump();
+        Check(string.Join(",",log)=="timer"&&last==c,"timer retries");
+    }
+    static Selection ReadySnap(Bar bar,R box){
+        bar.Begin();
+        var s=Get<Selection>(bar,"sel");
+        s.SetMode(SelectionMode.Adjust,box);s.changed();
+        Check(Get<AppState>(bar,"state")==AppState.Ready,"snap ready");
+        return s;
+    }
+    static void ClipboardSession(Bar bar,R box){
+        var real=Get<ClipboardCopier>(bar,"clipboard");
+        bool busy=false;
+        var copier=new ClipboardCopier(image=>{if(busy)throw new System.Runtime.InteropServices.COMException("busy");});
+        Set(bar,"clipboard",copier);
+        Action<string> release=label=>{
+            Check(copier.State!=ClipboardCopyState.Idle,"copy waiting: "+label);
+            busy=false;Call(copier,"Attempt");
+            Check(copier.State==ClipboardCopyState.Idle,"copy finished: "+label);
+        };
+        Action<AppState,string> expect=(next,label)=>Check(Get<AppState>(bar,"state")==next,label);
+        ReadySnap(bar,box);
+        busy=true;Call(bar,"DismissSnap");
+        expect(AppState.Ready,"dismissal waits for the copy");
+        release("dismiss");expect(AppState.Idle,"dismissal completes after the copy");
+
+        ReadySnap(bar,box);
+        busy=true;Call(bar,"CopyAndDismiss");Call(bar,"Cancel");bar.Begin();
+        release("new capture");expect(AppState.Selecting,"late copy leaves a new capture alone");
+        Call(bar,"Cancel");
+
+        ReadySnap(bar,box);
+        busy=true;Call(bar,"DismissSnap");Call(bar,"StartSnapDelay",5);
+        release("delay");expect(AppState.Delay,"late copy leaves a countdown alone");
+        Call(bar,"Cancel");
+
+        ReadySnap(bar,box);
+        busy=true;Call(bar,"DismissSnap");bar.SwitchMode(CaptureMode.Record);
+        release("record");expect(AppState.Ready,"late copy leaves record mode alone");
+        Call(bar,"Cancel");
+
+        var s=ReadySnap(bar,box);
+        busy=true;Call(bar,"DismissSnap");
+        s.StartDrag(s.CreateDrag(new Point(150,100)));
+        release("drawing");expect(AppState.Ready,"late copy does not interrupt a stroke");
+        busy=true;Call(bar,"DismissSnap");LoseCapture(s);
+        release("finished stroke");
+        Check(s.HasStrokes,"finished stroke kept");
+        Call(bar,"Cancel");expect(AppState.Idle,"clipboard session reset");
+        Set(bar,"clipboard",real);
+    }
+    static void Gating(Bar bar,R box){
+        Action<AppState,string> expect=(next,label)=>Check(Get<AppState>(bar,"state")==next,label);
+        Set(bar,"dialogOpen",true);
+        bar.Begin();expect(AppState.Idle,"dialog blocks second-launch capture");
+        Call(bar,"Shortcut");expect(AppState.Idle,"dialog blocks tray capture");
+        Check(!Prop<bool>(bar,"CanExit"),"dialog blocks exit");
+        Set(bar,"dialogOpen",false);
+        Check(Prop<bool>(bar,"CanExit"),"idle can exit");
+
+        ReadySnap(bar,box);
+        bar.SwitchMode(CaptureMode.Record);
+        Set(bar,"dialogOpen",true);
+        foreach(string command in new[]{"ConfirmSelection","Shortcut","Cancel","Open"}){
+            Call(bar,command);expect(AppState.Ready,"dialog blocks "+command);
+        }
+        Set(bar,"dialogOpen",false);
+        bar.SwitchMode(CaptureMode.Snap);
+        Set(bar,"dialogOpen",true);
+        Call(bar,"DismissSnap");expect(AppState.Ready,"dialog blocks dismissal");
+        foreach(AppState live in new[]{AppState.Live,AppState.Paused,AppState.Moving}){
+            Set(bar,"state",live);
+            Check(!Prop<bool>(bar,"InputBlocked")&&!Prop<bool>(bar,"CanExit"),"dialog never blocks stopping "+live);
+        }
+        Set(bar,"state",AppState.Ready);
+        Set(bar,"dialogOpen",false);
+
+        foreach(BackgroundOperation operation in new[]{BackgroundOperation.CheckingUpdate,BackgroundOperation.ApplyingUpdate}){
+            bar.SwitchMode(CaptureMode.Record);
+            Set(bar,"background",operation);
+            Call(bar,"ConfirmSelection");expect(AppState.Ready,operation+" blocks recording");
+        }
+        Call(bar,"Shortcut");expect(AppState.Idle,"updating still allows cancel");
+        Call(bar,"Shortcut");expect(AppState.Idle,"updating blocks tray capture");
+        bar.Begin();expect(AppState.Idle,"updating blocks second-launch capture");
+        Check(!Prop<bool>(bar,"CanExit"),"updating blocks exit");
+        Call(bar,"CheckUpdates");
+        Check(Get<BackgroundOperation>(bar,"background")==BackgroundOperation.ApplyingUpdate,"update cannot restart itself");
+        Set(bar,"background",BackgroundOperation.InstallingFfmpeg);
+        Call(bar,"CheckUpdates");
+        Check(Get<BackgroundOperation>(bar,"background")==BackgroundOperation.InstallingFfmpeg&&Prop<bool>(bar,"CanExit"),"install blocks update but not exit");
+        Set(bar,"background",BackgroundOperation.None);
+
+        bool inside=false,nested=false;
+        Func<int> show=()=>{
+            inside=Get<bool>(bar,"dialogOpen");
+            Modal(bar,()=>1);
+            nested=Get<bool>(bar,"dialogOpen");
+            throw new IOException("dialog");
+        };
+        try{Modal(bar,show);}catch(TargetInvocationException){}
+        Check(inside&&nested&&!Get<bool>(bar,"dialogOpen"),"nested and failed dialogs restore the gate");
+    }
+    static void Modal(Bar bar,Func<int> show){
+        typeof(Bar).GetMethod("Modal",Fields).MakeGenericMethod(typeof(int)).Invoke(bar,new object[]{show});
+    }
+    static void LiveTools(Bar bar,LiveInkOverlay overlay){
+        Action<InkInteraction,string> expect=(next,label)=>
+            Check(Get<InkToolState>(bar,"tool").Interaction==next&&overlay.Tool.Interaction==next,label);
+        foreach(AppState live in new[]{AppState.Live,AppState.Paused}){
+            Set(bar,"state",live);
+            Call(bar,"SelectShape",InkShape.Arrow);
+            Call(bar,"ToggleEraser");expect(InkInteraction.Erase,"live eraser");
+            Call(bar,"ToggleDraw");expect(InkInteraction.PassThrough,"draw off also turns the eraser off");
+            Check(overlay.Cursor==Cursors.Arrow,"pass-through cursor");
+            ClickSwatch(bar,"Blue");expect(InkInteraction.PassThrough,"color alone does not intercept clicks");
+            Call(bar,"ToggleEraser");expect(InkInteraction.Erase,"first eraser click erases");
+            Call(bar,"ToggleEraser");expect(InkInteraction.Draw,"eraser off returns to drawing");
+            Check(overlay.Tool.Shape==InkShape.Arrow,"shape survives every toggle");
+            ClickSwatch(bar,"Red");
+        }
+        Call(bar,"SelectShape",InkShape.Freehand);
+    }
+    static void MoveClosesPopups(Bar bar){
+        foreach(string popup in new[]{"ShapesMenu","TogglePicker"}){
+            Set(bar,"state",AppState.Paused);
+            Call(bar,"Build");
+            Call(bar,popup);
+            Window open=popup=="ShapesMenu"?(Window)Get<DelayMenu>(bar,"menu"):Get<ColorPickerPopover>(bar,"picker");
+            Check(open!=null&&open.IsVisible,popup+" open before move");
+            Call(bar,"BeginMove");
+            Check(!open.IsVisible&&Get<DelayMenu>(bar,"menu")==null&&Get<ColorPickerPopover>(bar,"picker")==null
+                &&Get<string>(bar,"openMenu")==null&&Get<AppState>(bar,"state")==AppState.Moving&&!bar.IsVisible,"move closes "+popup);
+        }
+        Set(bar,"state",AppState.Paused);Call(bar,"Build");ClickSwatch(bar,"Red");
+    }
     static void Lifecycle(){
         var bar=new Bar(TestScreen);
         Action<AppState> expect=next=>Check(Get<AppState>(bar,"state")==next,"expected "+next);
@@ -377,6 +556,7 @@ class StateMachineTest {
         Check(Get<R>(bar,"captureBox")==box,"box synchronized");
         Check(Get<CaptureMode>(bar,"mode")==CaptureMode.Snap&&s.SnapDrawMode,"default snap");
         PickerBehavior(bar,s);
+        WaitClipboard(bar);
         var toast=Get<Window>(bar,"copyToast");
         Check(toast!=null&&toast.IsVisible&&!toast.ShowActivated&&toast.Topmost,"copy toast shown");
         double k=s.scale;
@@ -385,7 +565,7 @@ class StateMachineTest {
         Check(!toastRect.IntersectsWith(boxDip)&&!toastRect.IntersectsWith(new Rect(bar.Left,bar.Top,bar.ActualWidth,bar.ActualHeight)),"toast clear of snap and toolbar");
         int styles=GetWindowLong(new System.Windows.Interop.WindowInteropHelper(toast).Handle,-20);
         Check((styles&0x080000A0)==0x080000A0,"click-through toast");
-        var copied=ReadClipboard();
+        var copied=ReadClipboard(bar);
         Check(copied!=null&&copied.PixelWidth==box.Width&&copied.PixelHeight==box.Height,"auto-copy crop");
         var first=Get<FrozenScreen>(bar,"frozen");
         Check(first.BitmapSource==Get<System.Windows.Media.Imaging.BitmapSource>(s,"backdrop"),"snap backdrop");
@@ -394,20 +574,23 @@ class StateMachineTest {
         Set(first,"pixelsWithCursor",pointerPixels);
         var screen=Forms.SystemInformation.VirtualScreen;
         pointerPixels.SetPixel(box.X-screen.X+5,box.Y-screen.Y+5,System.Drawing.Color.Red);
-        Set(bar,"settingsFile",Path.GetFullPath("test-output/snap-pointer.txt"));
+        string snapSettings=Path.Combine(Path.GetTempPath(),"sniprec-snap-pointer-"+Guid.NewGuid().ToString("N")+".txt");
+        Set(bar,"settingsFile",snapSettings);
         Set(bar,"snapCursor",false);
         bool recordCursor=Get<bool>(bar,"cursor");
         var pointerSample=new Int32Rect(5,5,1,1);
         var pointerPixel=new byte[4];
-        Call(bar,"ToggleSnapCursor");
-        var preview=Get<System.Windows.Media.Imaging.BitmapSource>(s,"backdrop");
-        Check(preview!=first.BitmapSource&&preview==first.GetBitmapSource(true)&&preview.IsFrozen,"pointer preview");
-        ReadClipboard().CopyPixels(pointerSample,pointerPixel,4,0);
-        Check(pointerPixel[2]==255,"clipboard shows pointer");
-        Call(bar,"ToggleSnapCursor");
-        ReadClipboard().CopyPixels(pointerSample,pointerPixel,4,0);
-        Check(pointerPixel[2]==0&&Get<System.Windows.Media.Imaging.BitmapSource>(s,"backdrop")==first.BitmapSource
-            &&Get<bool>(bar,"cursor")==recordCursor,"clean preview and clipboard preserve recording preference");
+        try{
+            Call(bar,"ToggleSnapCursor");
+            var preview=Get<System.Windows.Media.Imaging.BitmapSource>(s,"backdrop");
+            Check(preview!=first.BitmapSource&&preview==first.GetBitmapSource(true)&&preview.IsFrozen,"pointer preview");
+            ReadClipboard(bar).CopyPixels(pointerSample,pointerPixel,4,0);
+            Check(pointerPixel[2]==255,"clipboard shows pointer");
+            Call(bar,"ToggleSnapCursor");
+            ReadClipboard(bar).CopyPixels(pointerSample,pointerPixel,4,0);
+            Check(pointerPixel[2]==0&&Get<System.Windows.Media.Imaging.BitmapSource>(s,"backdrop")==first.BitmapSource
+                &&Get<bool>(bar,"cursor")==recordCursor,"clean preview and clipboard preserve recording preference");
+        }finally{File.Delete(snapSettings);File.Delete(snapSettings+".tmp");}
         var center=new Point(150,100);
         var draw=s.CreateDrag(center);
         Check(draw.Kind==DragKind.Draw&&s.CreateDrag(a).Kind==DragKind.Resize,"draw inside and resize edges");
@@ -420,7 +603,7 @@ class StateMachineTest {
         var anchor=s.GetStrokes()[0].Points[0];
         var sample=new Int32Rect((int)anchor.X-box.X,(int)anchor.Y-box.Y,1,1);
         var pixel=new byte[4];
-        ReadClipboard().CopyPixels(sample,pixel,4,0);
+        ReadClipboard(bar).CopyPixels(sample,pixel,4,0);
         Check(pixel[2]>200,"auto-copy ink");
         Check(s.GetStrokes()[0].Points.Count==2&&Get<System.Windows.Controls.Border>(bar,"undoButton").IsEnabled,"small stroke");
         s.StartDrag(s.CreateDrag(center));LoseCapture(s);
@@ -432,11 +615,11 @@ class StateMachineTest {
         Check(erase.Kind==DragKind.Erase&&s.CreateDrag(a).Kind==DragKind.Resize,"eraser preserves handles");
         s.StartDrag(erase);Call(s,"UpdateDrag",center);LoseCapture(s);
         Check(s.GetStrokes().Count==1&&s.GetStrokes()[0]==untouched,"snap erase only hit stroke");
-        ReadClipboard().CopyPixels(sample,pixel,4,0);
+        ReadClipboard(bar).CopyPixels(sample,pixel,4,0);
         Check(pixel[2]==0,"auto-copy erase");
         Call(bar,"ToggleEraser");
         s.ClearStrokes();Check(!s.HasStrokes&&!Get<System.Windows.Controls.Border>(bar,"undoButton").IsEnabled,"clear");
-        ReadClipboard().CopyPixels(sample,pixel,4,0);
+        ReadClipboard(bar).CopyPixels(sample,pixel,4,0);
         Check(pixel[2]==0,"auto-copy clear");
         Call(bar,"ToggleEraser");Call(bar,"ShapesMenu");
         var choices=(Controls.StackPanel)((Controls.Border)Get<DelayMenu>(bar,"menu").Content).Child;
@@ -444,14 +627,14 @@ class StateMachineTest {
         choices.Children[1].RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){
             RoutedEvent=UIElement.MouseLeftButtonUpEvent
         });
-        Check(!s.EraserMode&&s.PenShape==InkShape.Arrow&&s.CreateDrag(a).Kind==DragKind.Resize,"choose arrow and preserve handles");
+        Check(!s.Tool.Erasing&&s.Tool.Shape==InkShape.Arrow&&s.CreateDrag(a).Kind==DragKind.Resize,"choose arrow and preserve handles");
         Call(bar,"ToggleEraser");Call(bar,"ToggleEraser");
         Call(s,"UpdateDrag",center);
-        Check(!s.EraserMode&&s.PenShape==InkShape.Arrow&&s.Cursor==Cursors.Cross,"restore arrow");
+        Check(!s.Tool.Erasing&&s.Tool.Shape==InkShape.Arrow&&s.Cursor==Cursors.Cross,"restore arrow");
         s.StartDrag(s.CreateDrag(center));LoseCapture(s);
         Check(!s.HasStrokes&&!Get<Controls.Border>(bar,"undoButton").IsEnabled,"tiny snap discarded");
         s.StartDrag(s.CreateDrag(center));Call(s,"UpdateDrag",new Point(190,100));LoseCapture(s);
-        ReadClipboard().CopyPixels(sample,pixel,4,0);
+        ReadClipboard(bar).CopyPixels(sample,pixel,4,0);
         Check(s.GetStrokes()[0].Shape==InkShape.Arrow&&pixel[2]>200&&Get<Controls.Border>(bar,"undoButton").IsEnabled,"copy arrow");
         s.UndoStroke();Call(bar,"SelectShape",InkShape.Freehand);
         s.StartDrag(s.CreateDrag(center));LoseCapture(s);
@@ -461,7 +644,7 @@ class StateMachineTest {
         bar.SwitchMode(CaptureMode.Snap);
         Check(Get<FrozenScreen>(bar,"frozen")!=first&&s.SnapDrawMode&&Get<R>(bar,"captureBox")==box,"fresh snap");
         s.StartDrag(s.CreateDrag(a));Call(s,"UpdateDrag",new Point(40,40));LoseCapture(s);
-        Check(s.box.Width>box.Width&&ReadClipboard().PixelWidth==s.box.Width,"resize refreshes clipboard");
+        Check(s.box.Width>box.Width&&ReadClipboard(bar).PixelWidth==s.box.Width,"resize refreshes clipboard");
         s.StartDrag(s.CreateDrag(center));LoseCapture(s);
         var keptBox=s.box;var realDismiss=s.dismiss;int dismissed=0;s.dismiss=()=>dismissed++;
         s.StartDrag(s.CreateDrag(new Point(10,10)));LoseCapture(s);
@@ -474,7 +657,7 @@ class StateMachineTest {
         Call(s,"UpdateDrag",new Point(110,110));
         Check(!s.HasStrokes,"new crop clears ink");
         LoseCapture(s);
-        Check(ReadClipboard().PixelWidth==s.box.Width,"new crop refreshes clipboard");
+        Check(ReadClipboard(bar).PixelWidth==s.box.Width,"new crop refreshes clipboard");
         s.SetMode(SelectionMode.Adjust,box);s.changed();
         Call(bar,"Settings");Check(Get<DelayMenu>(bar,"menu")!=null,"settings");Call(bar,"CloseMenu");
         bar.SwitchMode(CaptureMode.Record);
@@ -522,17 +705,22 @@ class StateMachineTest {
         Set(bar,"rec",FormatterServices.GetUninitializedObject(typeof(Recorder)));
         Set(bar,"state",AppState.Live);
         Call(bar,"SelectShape",InkShape.Box);
-        Check(overlay.Drawing&&overlay.Cursor==Cursors.Cross&&Get<InkShape>(overlay,"shape")==InkShape.Box,"live shape enables drawing");
+        Check(overlay.Tool.Active&&overlay.Cursor==Cursors.Cross&&overlay.Tool.Shape==InkShape.Box,"live shape enables drawing");
         Call(bar,"ToggleEraser");
         ClickSwatch(bar,"Blue");
-        Check(!overlay.Erasing&&Get<InkShape>(overlay,"shape")==InkShape.Box
+        Check(!overlay.Tool.Erasing&&overlay.Tool.Shape==InkShape.Box
             &&Get<System.Windows.Media.Color>(overlay,"color").B==246,"blue swatch restores box");
         ClickSwatch(bar,"Red");
         Set(bar,"state",AppState.Paused);
-        overlay.SetDrawing(false);
+        Call(bar,"ToggleDraw");
+        Check(!overlay.Tool.Active&&overlay.Tool.Shape==InkShape.Box,"draw off passes clicks through and keeps shape");
         Call(bar,"SelectShape",InkShape.Freehand);
-        Check(overlay.Drawing&&overlay.Cursor==Cursors.Pen,"paused freehand enables drawing");
+        Check(overlay.Tool.Active&&overlay.Cursor==Cursors.Pen,"paused freehand enables drawing");
+        LiveTools(bar,overlay);
+        MoveClosesPopups(bar);
         Call(bar,"Reset");
+        ClipboardSession(bar,box);
+        Gating(bar,box);
         // Model a drop that arrived before the background encoder finished.
         var pending=new MoveSession(box,true);
         pending.Drop.SetResult(box);
@@ -549,12 +737,13 @@ class StateMachineTest {
         bar.Begin();
         Check(Get<CaptureMode>(bar,"mode")==CaptureMode.Snap,"reset to snap");
         Set(bar,"saveLocationKind",SaveLocationKind.Custom);
-        Set(bar,"customSaveFolder",Path.GetFullPath("test-output"));
+        Set(bar,"customSaveFolder",Path.GetTempPath());
         s=Get<Selection>(bar,"sel");
         s.SetMode(SelectionMode.Adjust,box);s.changed();
+        WaitClipboard(bar);
         Check(toast.IsVisible&&toast==Get<Window>(bar,"copyToast"),"reuse copy toast");
         s.StartDrag(s.CreateDrag(center));LoseCapture(s);
-        ReadClipboard().CopyPixels(sample,pixel,4,0);
+        ReadClipboard(bar).CopyPixels(sample,pixel,4,0);
         Check(pixel[2]>200,"ink before delayed recapture");
         Call(bar,"StartSnapDelay",5);
         expect(AppState.Delay);
@@ -563,7 +752,7 @@ class StateMachineTest {
         expect(AppState.Ready);
         s=Get<Selection>(bar,"sel");
         Check(s.SnapDrawMode&&s.box==box&&Get<R>(bar,"captureBox")==box,"delay restores box");
-        ReadClipboard().CopyPixels(sample,pixel,4,0);
+        ReadClipboard(bar).CopyPixels(sample,pixel,4,0);
         Check(pixel[2]==0&&toast.IsVisible,"delayed capture refreshes clipboard");
         Call(bar,"Cancel");
         Check(!toast.IsVisible,"cancel hides toast");
@@ -571,6 +760,7 @@ class StateMachineTest {
         s=Get<Selection>(bar,"sel");
         s.SetMode(SelectionMode.Adjust,box);s.changed();
         Call(bar,"CopyAndDismiss");
+        WaitClipboard(bar);
         expect(AppState.Idle);
         Check(toast.IsVisible,"Ctrl+C keeps toast after reset");
         var frame=new System.Windows.Threading.DispatcherFrame();
@@ -583,6 +773,16 @@ class StateMachineTest {
         timeout.Stop();
         toast.IsVisibleChanged-=hidden;
         Check(!toast.IsVisible,"copy toast auto-hide");
+        bar.Begin();
+        s=Get<Selection>(bar,"sel");
+        s.SetMode(SelectionMode.Adjust,box);s.changed();
+        s.StartDrag(s.CreateDrag(center));LoseCapture(s);
+        Call(bar,"DismissSnap");
+        WaitClipboard(bar);
+        expect(AppState.Idle);
+        Check(!toast.IsVisible,"dismiss snap hides toast");
+        ReadClipboard(bar).CopyPixels(sample,pixel,4,0);
+        Check(pixel[2]>200,"dismiss snap keeps annotated clipboard");
         bar.Begin();
         s=Get<Selection>(bar,"sel");
         s.SetMode(SelectionMode.Adjust,box);s.changed();
@@ -675,12 +875,17 @@ class StateMachineTest {
             }
             string ff=Recorder.FindFfmpeg();
             Check(ff==null||File.Exists(ff),"FindFfmpeg returns null or existing exe");
+            var ffField=typeof(Recorder).GetField("ffmpegPath",BindingFlags.Static|BindingFlags.NonPublic);
+            string bogus=Path.Combine(recorder.dir,"missing-ffmpeg.exe");
+            ffField.SetValue(null,bogus);
+            string ff2=Recorder.FindFfmpeg();
+            Check(ff2!=bogus&&(ff2==null||File.Exists(ff2)),"FindFfmpeg invalidates stale cached path");
         }finally{Recorder.Folder=folder;Directory.Delete(recorder.dir,true);}
     }
     [STAThread] static int Main(){
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
         try{
-            Tiers();Moves();Audio();Errors();MicHelpers();Grip();Annotations();ColorMath();Lifecycle();
+            Tiers();Moves();Audio();Errors();MicHelpers();Grip();Annotations();ColorMath();ClipboardStates();Lifecycle();
             Console.WriteLine("PASS: "+checks+" checks");
             return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex);return 1;}

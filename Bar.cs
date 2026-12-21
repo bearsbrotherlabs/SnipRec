@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -16,6 +17,7 @@ using Path=System.IO.Path;
 enum CaptureMode { Snap, Record }
 enum SaveLocationKind { Snaps, Downloads, Custom }
 enum AppState { Idle, Selecting, Ready, Delay, Live, Pausing, Paused, Moving, Saving }
+enum BackgroundOperation { None, CheckingUpdate, ApplyingUpdate, InstallingFfmpeg }
 enum MovePhase { StoppingSegment, Previewing }
 enum PostMoveAction { Pause, Resume, Stop }
 
@@ -53,11 +55,11 @@ class DelayMenu:Window {
         Deactivated+=(s,e)=>dismiss();
         KeyDown+=(s,e)=>{if(e.Key==Key.Escape)dismiss();};
     }
-    public void Open(double bottom,double alignRightOffset=-1){
+    public void Open(double bottom,double alignRightOffset){
         var content=(UIElement)Content;
         content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
-        double w=content.DesiredSize.Width,h=content.DesiredSize.Height;
-        Left=alignRightOffset>=0?Owner.Left+Owner.ActualWidth-alignRightOffset:Owner.Left+Owner.ActualWidth-w;
+        double h=content.DesiredSize.Height;
+        Left=Owner.Left+Owner.ActualWidth-alignRightOffset;
         Top=Owner.Top+Owner.ActualHeight+h+6<bottom?Owner.Top+Owner.ActualHeight+6:Owner.Top-h-6;
         Show();UpdateLayout();
         Mouse.Capture(this,System.Windows.Input.CaptureMode.SubTree);
@@ -241,14 +243,16 @@ class Bar:Window,Forms.IWin32Window {
     IntPtr Forms.IWin32Window.Handle {get{return hwnd;}}
     CaptureMode mode;
     FrozenScreen frozen;
-    bool snapCursor,eraserMode;
-    InkShape penShape;
+    bool snapCursor;
+    InkToolState tool=new InkToolState(InkInteraction.Draw,InkShape.Freehand);
+    ClipboardCopier clipboard=new ClipboardCopier(ClipboardCopier.WriteImage);
     Border shapesButton;
     LiveInkOverlay liveInk;
     SaveLocationKind saveLocationKind;
     string customSaveFolder="";
     uint hotkeyMods=6,hotkeyVk=0x20;
-    bool binding,updating,dialogOpen;
+    bool binding,dialogOpen;
+    BackgroundOperation background;
     TextBlock updateLabel;
     string updateStatus="Check for updates";
     Color penColor=Color.FromRgb(255,69,84),customColor=Color.FromRgb(250,188,54);
@@ -305,6 +309,10 @@ class Bar:Window,Forms.IWin32Window {
     int delay,fps=30;
     AppState state=AppState.Idle;
     bool Choosing {get{return state==AppState.Selecting||state==AppState.Ready;}}
+    bool SessionActive {get{return state!=AppState.Idle&&!Choosing&&state!=AppState.Delay;}}
+    // An open dialog owns input, but must never stand in the way of stopping a recording.
+    bool InputBlocked {get{return dialogOpen&&!SessionActive;}}
+    bool CanExit {get{return !SessionActive&&!dialogOpen&&background!=BackgroundOperation.ApplyingUpdate;}}
     string last,openMenu;
     DateTime until;
     TextBlock time,dimensions;
@@ -450,7 +458,7 @@ class Bar:Window,Forms.IWin32Window {
         m.Items.Add("Capture / Stop",null,(s,e)=>Shortcut());
         m.Items.Add("Pause / Resume",null,(s,e)=>Pause());
         m.Items.Add("Open save folder",null,(s,e)=>Open());
-        m.Items.Add("Exit SnipRec",null,(s,e)=>{if(state==AppState.Idle||Choosing||state==AppState.Delay)Application.Current.Shutdown();else MessageBox.Show("Stop and save your recording before exiting.");});
+        m.Items.Add("Exit SnipRec",null,(s,e)=>RequestExit());
         tray.ContextMenuStrip=m;UpdateTray();
         Application.Current.Exit+=(s,e)=>{HideCopyToast();if(copyToast!=null)copyToast.Close();StopMenuProbes();StopBarProbe();ReleaseFrozen();CloseOutline();
             for(int id=1;id<=3;id++)UnregisterHotKey(hwnd,id);
@@ -465,7 +473,20 @@ class Bar:Window,Forms.IWin32Window {
         meterTimer.Tick+=(s,e)=>TickMeters();
         PreviewKeyDown+=CaptureKeys;
     }
+    void RequestExit(){
+        if(CanExit)Application.Current.Shutdown();
+        else if(dialogOpen)return;
+        else if(background==BackgroundOperation.ApplyingUpdate)Notify("SnipRec is updating and will restart by itself.");
+        else Modal(()=>MessageBox.Show("Stop and save your recording before exiting."));
+    }
+    T Modal<T>(Func<T> show){
+        bool outer=dialogOpen;
+        dialogOpen=true;
+        try{return show();}
+        finally{dialogOpen=outer;}
+    }
     void CaptureKeys(object sender,KeyEventArgs e){
+        if(InputBlocked){e.Handled=true;return;}
         if(e.Key==Key.Escape)Cancel();
         else if(e.Key==Key.Enter)ConfirmSelection();
         else if(state==AppState.Ready&&mode==CaptureMode.Snap&&Keyboard.Modifiers==ModifierKeys.Control){
@@ -479,7 +500,7 @@ class Bar:Window,Forms.IWin32Window {
     IntPtr Hook(IntPtr h,int msg,IntPtr w,IntPtr l,ref bool handled){
         if(msg!=0x312)return IntPtr.Zero;
         handled=true;
-        if(!binding&&!dialogOpen)Dispatcher.BeginInvoke(new Action(()=>{
+        if(!binding)Dispatcher.BeginInvoke(new Action(()=>{
             if(w.ToInt32()==1)Shortcut();
             else if(w.ToInt32()==2)Pause();
             else ToggleDraw();
@@ -493,18 +514,21 @@ class Bar:Window,Forms.IWin32Window {
     }
     void Warn(string msg){
         if(tray!=null&&tray.Visible)tray.ShowBalloonTip(4500,"SnipRec",msg,Forms.ToolTipIcon.Warning);
-        else if(hwnd!=IntPtr.Zero)MessageBox.Show(msg,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning);
+        else if(hwnd!=IntPtr.Zero)Modal(()=>MessageBox.Show(msg,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning));
     }
     void Notify(string msg){if(tray!=null&&tray.Visible)tray.ShowBalloonTip(3500,"SnipRec",msg,Forms.ToolTipIcon.Info);}
-    void Open(){if(Choosing)Cancel();
+    void Open(){
+        if(InputBlocked)return;
+        if(Choosing)Cancel();
         System.IO.Directory.CreateDirectory(Recorder.Folder);
         Process.Start("explorer.exe",System.IO.File.Exists(last)?"/select,\""+last+"\"":"\""+Recorder.Folder+"\"");
     }
-    void Shortcut(){if(state==AppState.Idle)Begin();else if(state==AppState.Live||state==AppState.Paused||state==AppState.Moving)Stop();else Cancel();}
+    void Shortcut(){if(InputBlocked)return;if(state==AppState.Idle)Begin();else if(state==AppState.Live||state==AppState.Paused||state==AppState.Moving)Stop();else Cancel();}
     public void Begin(){
-        if(state!=AppState.Idle)return;
+        if(state!=AppState.Idle||InputBlocked)return;
+        if(background==BackgroundOperation.ApplyingUpdate){Notify("SnipRec is updating and will restart by itself.");return;}
         HideCopyToast();
-        eraserMode=false;
+        SetTool(tool.With(InkInteraction.Draw));
         mode=CaptureMode.Snap;
         try{frozen=capture();}catch(Exception e){Fail(e);return;}
         state=AppState.Selecting;
@@ -520,7 +544,7 @@ class Bar:Window,Forms.IWin32Window {
             sel.Activated+=(s,e)=>RaiseBar();
             if(frozen!=null)sel.SetBackdrop(frozen.GetBitmapSource(snapCursor));
         }
-        SyncInkTool();
+        SetTool(tool);
         dpiScale=sel.scale;
         sel.SetMode(mode,captureBox);
     }
@@ -609,34 +633,30 @@ class Bar:Window,Forms.IWin32Window {
         if(!copyToast.IsVisible)copyToast.Show();
         copyTimer.Stop();copyTimer.Start();
     }
-    void CopyAndDismiss(){if(CopySnapToClipboard())Reset();}
-    bool installingFfmpeg;
+    void CopyAndDismiss(){CopySnapToClipboard(true,true);}
     // True when recording can go ahead. Otherwise offers a one-time winget install of FFmpeg,
     // but only when no ffmpeg.exe exists anywhere SnipRec can find it (PATH, winget folders, next to the exe).
     bool EnsureFfmpeg(){
         if(Recorder.FindFfmpeg()!=null)return true;
-        if(installingFfmpeg){Notify("FFmpeg is still installing. Try again when it finishes.");return false;}
+        if(background==BackgroundOperation.InstallingFfmpeg){Notify("FFmpeg is still installing. Try again when it finishes.");return false;}
         string winget=FindWinget();
-        dialogOpen=true;
-        try{
-            if(winget==null){
-                MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet, and Windows Package Manager (winget) wasn't found to install it automatically.\n\nInstall FFmpeg from ffmpeg.org and add it to PATH, then try again. Snaps work without it.","SnipRec",MessageBoxButton.OK,MessageBoxImage.Information);
-                return false;
-            }
-            var answer=MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet.\n\nInstall it now? A window will open and show the progress (about 100 MB). Snaps work without it.","SnipRec",MessageBoxButton.YesNo,MessageBoxImage.Question);
-            if(answer!=MessageBoxResult.Yes)return false;
-        }finally{dialogOpen=false;}
+        if(winget==null){
+            Modal(()=>MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet, and Windows Package Manager (winget) wasn't found to install it automatically.\n\nInstall FFmpeg from ffmpeg.org and add it to PATH, then try again. Snaps work without it.","SnipRec",MessageBoxButton.OK,MessageBoxImage.Information));
+            return false;
+        }
+        var answer=Modal(()=>MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet.\n\nInstall it now? A window will open and show the progress (about 100 MB). Snaps work without it.","SnipRec",MessageBoxButton.YesNo,MessageBoxImage.Question));
+        if(answer!=MessageBoxResult.Yes)return false;
         Cancel(); // get the full-screen selection out of the way so the install window is visible
         InstallFfmpeg(winget);
         return false;
     }
     async void InstallFfmpeg(string winget){
-        installingFfmpeg=true;
+        background=BackgroundOperation.InstallingFfmpeg;
         try{
             var info=new ProcessStartInfo(winget,"install --id Gyan.FFmpeg --exact --source winget --accept-package-agreements --accept-source-agreements"){UseShellExecute=false};
             using(var p=Process.Start(info))await Task.Run(()=>p.WaitForExit());
-        }catch(Exception e){installingFfmpeg=false;Warn("Could not start the FFmpeg install: "+e.Message);return;}
-        installingFfmpeg=false;
+        }catch(Exception e){background=BackgroundOperation.None;Warn("Could not start the FFmpeg install: "+e.Message);return;}
+        background=BackgroundOperation.None;
         if(Recorder.FindFfmpeg()!=null)Notify("FFmpeg is installed. You can record video now.");
         else Warn("FFmpeg didn't finish installing. Try recording again to retry, or install it from ffmpeg.org.");
     }
@@ -646,16 +666,30 @@ class Bar:Window,Forms.IWin32Window {
     }
     // Click outside the box: leave with the marked-up snap still on the clipboard.
     void DismissSnap(){
-        if(sel==null||state!=AppState.Ready||mode!=CaptureMode.Snap)return;
+        if(sel==null||state!=AppState.Ready||mode!=CaptureMode.Snap||InputBlocked)return;
         HideCopyToast();
-        if(CopySnapToClipboard(false))Reset();
+        CopySnapToClipboard(false,true);
     }
-    bool CopySnapToClipboard(bool showToast=true){
-        if(frozen==null||state!=AppState.Ready||sel==null||sel.IsDragging)return false;
-        try{frozen.CopyToClipboard(captureBox,sel.GetStrokes(),snapCursor);}
-        catch(Exception e){HideCopyToast();Warn("Could not copy snap: "+e.Message);return false;}
-        if(showToast)ShowCopyToast();
-        return true;
+    // The copy may finish later if another app holds the clipboard. The frozen screen identifies the capture
+    // session, so a late result can't show a toast over, or dismiss, whatever the user has moved on to.
+    void CopySnapToClipboard(bool showToast=true,bool dismiss=false){
+        if(frozen==null||state!=AppState.Ready||sel==null||sel.IsDragging)return;
+        var session=frozen;
+        Action<Exception> done=error=>{
+            bool sameSession=frozen==session&&state==AppState.Ready;
+            if(error!=null){
+                if(sameSession)HideCopyToast();
+                Warn("Could not copy snap: "+error.Message);
+                return;
+            }
+            if(!sameSession)return;
+            if(showToast)ShowCopyToast();
+            if(dismiss&&!sel.IsDragging&&!InputBlocked)Reset();
+        };
+        System.Windows.Media.Imaging.BitmapSource image;
+        try{image=session.RenderImage(captureBox,sel.GetStrokes(),snapCursor);}
+        catch(Exception e){done(e);return;}
+        clipboard.Copy(image,done);
     }
     void OnSnapInkChanged(){
         if(mode!=CaptureMode.Snap)return;
@@ -665,7 +699,7 @@ class Bar:Window,Forms.IWin32Window {
     void SaveSnap(){
         if(frozen==null||state!=AppState.Ready||sel.IsDragging)return;
         try{last=frozen.SavePng(GetSaveFolder(),captureBox,sel.GetStrokes(),snapCursor);}
-        catch(Exception e){MessageBox.Show(this,e.Message,"Could not save snap");return;}
+        catch(Exception e){Modal(()=>MessageBox.Show(this,e.Message,"Could not save snap"));return;}
         HideCopyToast();CopySnapToClipboard(false);Reset();
         Notify("Saved snap to "+Path.GetFileName(GetSaveFolder())+". Click to show.");
     }
@@ -675,6 +709,7 @@ class Bar:Window,Forms.IWin32Window {
         if(window!=null)window.Close();
     }
     void Cancel(){
+        if(InputBlocked)return;
         HideCopyToast();
         if(Choosing||state==AppState.Delay)Reset();
     }
@@ -684,9 +719,9 @@ class Bar:Window,Forms.IWin32Window {
     Border Button(string icon,string title,string tip,Action click,Brush bg=null,Brush fg=null,StackPanel parent=null){
         var line=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
         var ink=fg??Pale;
-        if(icon=="pointer"||icon=="muteMic"||icon=="folder"){
+        if(icon=="pointer"||icon=="folder"){
             var shape=new System.Windows.Shapes.Path{Width=17,Height=17,Stretch=Stretch.Uniform,Margin=new Thickness(7,0,7,0),Stroke=ink,StrokeThickness=1.5,StrokeLineJoin=PenLineJoin.Round,StrokeEndLineCap=PenLineCap.Round};
-            shape.Data=Geometry.Parse(icon=="folder"?"M2,5 L8,5 10,7 20,7 20,18 2,18 Z M2,9 L20,9":icon=="pointer"?"M3,2 L18,11 11,12 7,18 Z":"M7,8 L7,5 A3,3 0 0 1 13,5 L13,10 M12,12 Q7,14 7,9 M4,9 A6,6 0 0 0 14,14 M16,10 L16,9 M10,15 L10,19 M7,19 L13,19 M2,2 L18,18");
+            shape.Data=Geometry.Parse(icon=="folder"?"M2,5 L8,5 10,7 20,7 20,18 2,18 Z M2,9 L20,9":"M3,2 L18,11 11,12 7,18 Z");
             line.Children.Add(shape);
         }else if(icon!=""){
             var glyph=Label(icon,ink,16);glyph.FontFamily=new FontFamily("Segoe MDL2 Assets");line.Children.Add(glyph);
@@ -961,9 +996,7 @@ class Bar:Window,Forms.IWin32Window {
         parent.Children.Add(b);
     }
     bool Pick(Forms.CommonDialog dialog){
-        dialogOpen=true;
-        try{return dialog.ShowDialog(this)==Forms.DialogResult.OK;}
-        finally{dialogOpen=false;}
+        return Modal(()=>dialog.ShowDialog(this))==Forms.DialogResult.OK;
     }
     void ChooseFolder(SaveLocationKind kind){
         CloseMenu();
@@ -1020,46 +1053,105 @@ class Bar:Window,Forms.IWin32Window {
         if(updateLabel!=null)updateLabel.Text=message;
     }
     async void CheckUpdates(){
-        if(updating)return;
-        updating=true;UpdateStatus("Checking…");
+        if(background==BackgroundOperation.InstallingFfmpeg)Notify("Wait for the FFmpeg install to finish before updating.");
+        if(background!=BackgroundOperation.None)return;
+        background=BackgroundOperation.CheckingUpdate;UpdateStatus("Checking…");
         try{
-            var progress=new Progress<string>(UpdateStatus);
+            var progress=new Progress<BackgroundOperation>(next=>{background=next;UpdateStatus("Updating…");});
             var result=await Updater.CheckAndApplyAsync(AppVersion,Forms.Application.ExecutablePath,progress);
             UpdateStatus(result.Status);
             if(result.Shutdown)Application.Current.Shutdown();
         }catch(Exception e){UpdateStatus(e.Message);}
-        finally{updating=false;}
+        finally{background=BackgroundOperation.None;}
+    }
+    void HelpRow(Grid grid,int rowIndex,string keys,string desc){
+        grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        var key=new Border{Background=Paint("232732"),CornerRadius=new CornerRadius(5),Padding=new Thickness(6,2,6,2),
+            Margin=new Thickness(0,2,10,2),HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center,
+            Child=new TextBlock{Text=keys,Foreground=Mint,FontSize=11,FontWeight=FontWeights.SemiBold}};
+        var text=new TextBlock{Text=desc,Foreground=Pale,FontSize=12,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,2,0,2)};
+        Grid.SetRow(key,rowIndex);Grid.SetColumn(key,0);
+        Grid.SetRow(text,rowIndex);Grid.SetColumn(text,1);
+        grid.Children.Add(key);grid.Children.Add(text);
+    }
+    StackPanel BuildHelpBody(){
+        var help=new StackPanel{MaxWidth=310,Margin=new Thickness(10,2,10,6)};
+        var how=Label("How it works",Mint,12);how.Margin=new Thickness(2,2,2,4);
+        help.Children.Add(how);
+        var snapInfo=new TextBlock{Foreground=Pale,FontSize=12,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(2,0,2,6)};
+        snapInfo.Inlines.Add(new Run("Snap: "){Foreground=Brushes.White,FontWeight=FontWeights.SemiBold});
+        snapInfo.Inlines.Add("Drag to capture (auto-copies). Markup, click outside to dismiss, or use Delay to re-freeze after a countdown.");
+        help.Children.Add(snapInfo);
+        var recInfo=new TextBlock{Foreground=Pale,FontSize=12,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(2,0,2,6)};
+        recInfo.Inlines.Add(new Run("Record: "){Foreground=Brushes.White,FontWeight=FontWeights.SemiBold});
+        recInfo.Inlines.Add("Drag a region, pick audio/FPS/countdown, then press Record.");
+        help.Children.Add(recInfo);
+        help.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(0,2,0,6)});
+        var keysTitle=Label("Shortcuts",Mint,12);keysTitle.Margin=new Thickness(2,0,2,4);
+        help.Children.Add(keysTitle);
+        var grid=new Grid{Margin=new Thickness(2,0,2,2)};
+        grid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        HelpRow(grid,0,ShortcutText,"Open SnipRec / Stop recording");
+        HelpRow(grid,1,"Enter","Save Snap / Start recording");
+        HelpRow(grid,2,"Ctrl + S","Save Snap as PNG");
+        HelpRow(grid,3,"Ctrl + Z","Undo last stroke");
+        HelpRow(grid,4,"Shift + Drag","Straight arrow, square, or circle");
+        HelpRow(grid,5,"Ctrl + Shift + D","Toggle Draw while recording");
+        HelpRow(grid,6,"Ctrl + Shift + P","Pause / Resume recording");
+        HelpRow(grid,7,"Esc","Cancel / Close");
+        help.Children.Add(grid);
+        return help;
     }
     void Settings(){
         bool was=openMenu=="settings";CloseMenu();if(was)return;
         openMenu="settings";
-        var items=new StackPanel{MinWidth=230};menu=new DelayMenu(this,CloseMenu);StyleWindow(menu,items);
-        var header=Label("Settings",Pale,12);header.Margin=new Thickness(12,4,12,6);
-        items.Children.Add(header);
+        var items=new StackPanel{MinWidth=250};menu=new DelayMenu(this,CloseMenu);StyleWindow(menu,items);
+        var tabs=new StackPanel{Orientation=Orientation.Horizontal};
+        var settingsBody=new StackPanel();
+        var helpBody=BuildHelpBody();
+        helpBody.Visibility=Visibility.Collapsed;
+        Border tabSettings=null,tabHelp=null;
+        Action<bool> selectTab=showHelp=>{
+            settingsBody.Visibility=showHelp?Visibility.Collapsed:Visibility.Visible;
+            helpBody.Visibility=showHelp?Visibility.Visible:Visibility.Collapsed;
+            tabSettings.Background=showHelp?Brushes.Transparent:Paint("364451");
+            ((TextBlock)((StackPanel)tabSettings.Child).Children[0]).Foreground=showHelp?Pale:Mint;
+            tabHelp.Background=showHelp?Paint("364451"):Brushes.Transparent;
+            ((TextBlock)((StackPanel)tabHelp.Child).Children[0]).Foreground=showHelp?Mint:Pale;
+        };
+        tabSettings=Button("","Settings","App settings",()=>selectTab(false),Paint("364451"),Mint,tabs);
+        tabSettings.Height=28;tabSettings.CornerRadius=new CornerRadius(10);
+        tabHelp=Button("","Help","How to use & shortcuts",()=>selectTab(true),Brushes.Transparent,Pale,tabs);
+        tabHelp.Height=28;tabHelp.CornerRadius=new CornerRadius(10);
+        items.Children.Add(new Border{Background=Paint("0F1219"),CornerRadius=new CornerRadius(12),Padding=new Thickness(2),
+            HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(10,4,10,6),Child=tabs});
         items.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,0,8,4)});
         bool enabled;
         string error;
-        if(!TryGetStartup(out enabled,out error))ErrorNote(items,"Could not read Windows startup: "+error);
-        else SettingRow(items,"Start with Windows","Launch SnipRec in the background when you sign in",GetStartup,SetStartup);
-        SettingRow(items,"Show in system tray","Show the SnipRec icon in the taskbar notification area",()=>showTray,on=>{showTray=on;if(tray!=null)tray.Visible=on;SaveSettings();});
-        ShortcutRow(items);
-        items.Children.Add(Label("Save folder",Mint,12));
+        if(!TryGetStartup(out enabled,out error))ErrorNote(settingsBody,"Could not read Windows startup: "+error);
+        else SettingRow(settingsBody,"Start with Windows","Launch SnipRec in the background when you sign in",GetStartup,SetStartup);
+        SettingRow(settingsBody,"Show in system tray","Show the SnipRec icon in the taskbar notification area",()=>showTray,on=>{showTray=on;if(tray!=null)tray.Visible=on;SaveSettings();});
+        ShortcutRow(settingsBody);
+        settingsBody.Children.Add(Label("Save folder",Mint,12));
         foreach(var kind in new[]{SaveLocationKind.Snaps,SaveLocationKind.Downloads,SaveLocationKind.Custom}){
             bool selected=kind==saveLocationKind;
             string title=kind==SaveLocationKind.Snaps?"Snaps folder":kind==SaveLocationKind.Downloads?"Downloads":"Custom folder…";
             string tip=kind==SaveLocationKind.Custom?customSaveFolder:Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),kind.ToString());
-            var item=Button(selected?"\uE73E":"",title,string.IsNullOrEmpty(tip)?title:tip,()=>ChooseFolder(kind),null,selected?Mint:Pale,items);
+            var item=Button(selected?"\uE73E":"",title,string.IsNullOrEmpty(tip)?title:tip,()=>ChooseFolder(kind),null,selected?Mint:Pale,settingsBody);
             item.HorizontalAlignment=HorizontalAlignment.Left;
             if(!selected)item.Margin=new Thickness(26,0,2,0);
         }
-        items.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,4,8,4)});
+        settingsBody.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,4,8,4)});
         var updates=new StackPanel{Orientation=Orientation.Horizontal};
         updates.Children.Add(Label("Version "+AppVersion,Pale,12));
         var status=updateLabel=Label(updateStatus,Mint,13);
         status.MaxWidth=210;status.TextWrapping=TextWrapping.Wrap;
         var check=new Border{Background=Paint("1D3938"),CornerRadius=new CornerRadius(9),MinHeight=34,Child=status,Cursor=Cursors.Hand};
         check.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;CheckUpdates();};
-        updates.Children.Add(check);items.Children.Add(updates);
+        updates.Children.Add(check);settingsBody.Children.Add(updates);
+        items.Children.Add(settingsBody);
+        items.Children.Add(helpBody);
         var screen=Forms.Screen.FromHandle(hwnd).WorkingArea;
         menu.OpenAt(Left+ActualWidth-360,screen.Bottom/dpiScale,screen.Left/dpiScale,screen.Right/dpiScale);
     }
@@ -1078,15 +1170,22 @@ class Bar:Window,Forms.IWin32Window {
         if(sel!=null)sel.PenColor=color;
         if(liveInk!=null)liveInk.SetColor(color);
     }
+    void SetTool(InkToolState next){
+        tool=next;
+        if(sel!=null)sel.Tool=next;
+        if(liveInk!=null)liveInk.SetTool(next);
+    }
+    void StopErasing(){if(tool.Erasing)SetTool(tool.With(InkInteraction.Draw));}
     void TogglePicker(){
         bool was=picker!=null;
         CloseMenu();
         if(was)return;
         Color saved=customColor,previous=penColor;
-        bool selected=customSelected,erasing=eraserMode;
-        if(!selected||erasing){
-            customSelected=true;eraserMode=false;
-            SetPen(customColor);SyncInkTool();Build();
+        bool selected=customSelected;
+        var previousTool=tool;
+        if(!selected||tool.Erasing){
+            customSelected=true;
+            SetPen(customColor);StopErasing();Build();
         }
         var anchor=customRing;
         var dot=(Border)anchor.Child;
@@ -1095,8 +1194,8 @@ class Bar:Window,Forms.IWin32Window {
             dot.Background=new SolidColorBrush(c);
             ((TextBlock)dot.Child).Foreground=c.R+c.G+c.B>390?Dark:Brushes.White;
         },()=>{
-            customColor=saved;customSelected=selected;eraserMode=erasing;
-            SetPen(previous);SyncInkTool();Build();
+            customColor=saved;customSelected=selected;
+            SetPen(previous);SetTool(previousTool);Build();
         });
         picker=pop;openMenu="color";
         pop.Closing+=(s,e)=>{if(picker==pop){picker=null;openMenu=null;}};
@@ -1110,7 +1209,7 @@ class Bar:Window,Forms.IWin32Window {
         pop.Open(this,anchor,dpiScale);
     }
     void Swatch(string name,Color color,bool custom=false){
-        bool selected=!eraserMode&&customSelected==custom&&penColor==color;
+        bool selected=!tool.Erasing&&customSelected==custom&&penColor==color;
         var dot=new Border{Background=new SolidColorBrush(color),Width=21,Height=21,CornerRadius=new CornerRadius(11),
             BorderThickness=new Thickness(1),BorderBrush=Paint("88909F")};
         if(custom)dot.Child=new TextBlock{Text="+",Foreground=color.R+color.G+color.B>390?Dark:Brushes.White,
@@ -1133,25 +1232,17 @@ class Bar:Window,Forms.IWin32Window {
             if(custom&&selected){TogglePicker();return;}
             CloseMenu();
             customSelected=custom;SetPen(custom?customColor:color);
-            eraserMode=false;SyncInkTool();
+            StopErasing();
             Build();
         };
         row.Children.Add(ring);
     }
     void ToggleEraser(){
-        eraserMode=!eraserMode;
-        if(!Choosing&&liveInk!=null&&eraserMode&&!liveInk.Drawing)liveInk.SetDrawing(true);
-        SyncInkTool();Build();
-    }
-    void SyncInkTool(){
-        if(sel!=null){sel.EraserMode=eraserMode;sel.PenShape=penShape;}
-        if(liveInk!=null){liveInk.SetErasing(eraserMode);liveInk.SetShape(penShape);}
+        SetTool(tool.With(tool.Erasing?InkInteraction.Draw:InkInteraction.Erase));Build();
     }
     void SelectShape(InkShape shape){
         CloseMenu();
-        penShape=shape;eraserMode=false;
-        SyncInkTool();
-        if(!Choosing&&liveInk!=null&&!liveInk.Drawing)liveInk.SetDrawing(true);
+        SetTool(new InkToolState(InkInteraction.Draw,shape));
         Build();
     }
     void ShapesMenu(){
@@ -1159,7 +1250,7 @@ class Bar:Window,Forms.IWin32Window {
         openMenu="shapes";
         var items=new StackPanel();menu=new DelayMenu(this,CloseMenu);StyleWindow(menu,items);
         foreach(InkShape shape in Enum.GetValues(typeof(InkShape))){
-            bool selected=shape==penShape;
+            bool selected=shape==tool.Shape;
             string title=shape==InkShape.Freehand?"Freehand (Pen)":shape.ToString();
             Button(selected?"\uE73E":"",title,title,()=>SelectShape(shape),null,selected?Mint:Pale,items);
         }
@@ -1170,10 +1261,10 @@ class Bar:Window,Forms.IWin32Window {
     void InkTools(){
         Swatch("Red",Color.FromRgb(255,69,84));Swatch("Blue",Color.FromRgb(59,130,246));
         Swatch("Black",Color.FromRgb(20,22,27));Swatch("Custom",customColor,true);
-        bool armed=!eraserMode&&penShape!=InkShape.Freehand;
-        shapesButton=Button("",(armed?penShape.ToString():"Shapes")+" \u25BE","Shapes · Hold Shift to constrain",ShapesMenu,
+        bool armed=!tool.Erasing&&tool.Shape!=InkShape.Freehand;
+        shapesButton=Button("",(armed?tool.Shape.ToString():"Shapes")+" \u25BE","Shapes · Hold Shift to constrain",ShapesMenu,
             armed?Paint("1D3938"):null,armed?Mint:Pale);
-        Button("\uE75C","","Erase lines",ToggleEraser,eraserMode?Paint("1D3938"):null,eraserMode?Mint:Pale);
+        Button("\uE75C","","Erase lines",ToggleEraser,tool.Erasing?Paint("1D3938"):null,tool.Erasing?Mint:Pale);
         undoButton=Button("\uE7A7","",Choosing?"Undo · Ctrl+Z":"Undo",()=>{if(Choosing)UndoSnap();else liveInk.Undo();});
         clearButton=Button("\uE74D","","Clear",()=>{if(Choosing)sel.ClearStrokes();else liveInk.Clear();});
         RefreshInk();
@@ -1184,12 +1275,19 @@ class Bar:Window,Forms.IWin32Window {
     }
     void ToggleDraw(){
         if(liveInk==null||(state!=AppState.Live&&state!=AppState.Paused))return;
-        liveInk.SetDrawing(!liveInk.Drawing);Build();
+        SetTool(tool.With(tool.Active?InkInteraction.PassThrough:InkInteraction.Draw));Build();
     }
     void SnapOptions(){
         Button("pointer","","Show pointer"+(snapCursor?" on":" off"),ToggleSnapCursor,
             snapCursor?Paint("1D3938"):null,snapCursor?Mint:Pale);
         Button("\uE916","Delay  \u25BE","Delayed snap",SnapDelayMenu);
+    }
+    void RecordOptions(){
+        Toggle(system?"\uE767":"\uE74F","System audio",system,()=>system=!system);
+        MicControl();
+        Toggle("pointer","Show pointer",cursor,()=>cursor=!cursor);
+        Button("",fps+" fps","Switch frame rate",()=>{fps=90-fps;SaveSettings();Build();});
+        Button("\uE916",(delay==0?"Off":delay+"s")+"  ▾","Countdown before recording",Options);
     }
     void ToggleSnapCursor(){
         snapCursor=!snapCursor;SaveSettings();
@@ -1206,9 +1304,15 @@ class Bar:Window,Forms.IWin32Window {
         if(Choosing){
             ModePill();
             if(state==AppState.Selecting){
-                row.Children.Add(Label("SnipRec",Mint,16));Divider();
-                row.Children.Add(Label("Drag to select an area",Brushes.White));
-                if(mode==CaptureMode.Snap){Divider();SnapOptions();}
+                if(mode==CaptureMode.Snap){
+                    row.Children.Add(Label("SnipRec",Mint,16));Divider();
+                    row.Children.Add(Label("Drag to select an area",Brushes.White));
+                    Divider();SnapOptions();
+                }else{
+                    row.Children.Add(Label("Drag to select an area",Brushes.White));
+                    Divider();RecordOptions();
+                }
+                Divider();
             }else if(mode==CaptureMode.Snap){
                 Button("\uE74E","Save","Save PNG · Enter / Ctrl+S",SaveSnap,Mint,Dark);
                 dimensions=Label("",Pale,12);row.Children.Add(dimensions);Divider();
@@ -1216,11 +1320,7 @@ class Bar:Window,Forms.IWin32Window {
             }else{
                 Button("\uE7C8","Record","Start recording  ·  Enter",Countdown,Coral,Dark);
                 dimensions=Label("",Pale,12);row.Children.Add(dimensions);Divider();
-                Toggle(system?"\uE767":"\uE74F","System audio",system,()=>system=!system);
-                MicControl();
-                Toggle("pointer","Show pointer",cursor,()=>cursor=!cursor);
-                Button("",fps+" fps","Switch frame rate",()=>{fps=90-fps;SaveSettings();Build();});
-                Button("\uE916",(delay==0?"Off":delay+"s")+"  ▾","Recording delay",Options);
+                RecordOptions();
                 Divider();
             }
             Button("folder","","Open save folder",Open);Button("\uE713","","Settings",Settings);Button("\uE711","","Cancel  ·  Esc",Cancel);
@@ -1231,7 +1331,7 @@ class Bar:Window,Forms.IWin32Window {
                 bool live=state==AppState.Live;
                 Button(live?"\uE769":"\uE768",live?"Pause":"Resume","Ctrl + Shift + P",Pause,null,Mint);
                 Button("\uE71A","Stop","Save  ·  "+ShortcutText,Stop,Coral,Dark);Divider();
-                bool drawing=liveInk.Drawing;
+                bool drawing=tool.Active;
                 Button("\uE70F","Draw","Ctrl + Shift + D",ToggleDraw,drawing?Mint:null,drawing?Dark:Pale);
                 InkTools();
             }
@@ -1301,11 +1401,12 @@ class Bar:Window,Forms.IWin32Window {
     }
     void Countdown(){
         if(state!=AppState.Ready||mode!=CaptureMode.Record||sel.IsDragging)return;
-        if(updating){Notify("Wait for the update check to finish before recording.");return;}
+        if(background==BackgroundOperation.CheckingUpdate||background==BackgroundOperation.ApplyingUpdate){Notify("Wait for the update check to finish before recording.");return;}
         if(!EnsureFfmpeg())return;
         CloseMenu();StopBarProbe();state=AppState.Delay;CloseSelection();until=DateTime.UtcNow.AddSeconds(delay);Build();Activate();
     }
     void ConfirmSelection(){
+        if(InputBlocked)return;
         if(state==AppState.Paused)ResumeSegment();
         else if(Choosing){if(mode==CaptureMode.Snap)SaveSnap();else Countdown();}
     }
@@ -1330,7 +1431,8 @@ class Bar:Window,Forms.IWin32Window {
             rec=new Recorder();
             liveInk=new LiveInkOverlay{inkChanged=RefreshInk};
             liveInk.SetColor(penColor);
-            SyncInkTool();
+            // Clicks go to the recorded app until the user picks a tool.
+            SetTool(tool.With(InkInteraction.PassThrough));
             liveInk.SetBox(captureBox,dpiScale);
             // Keep the toolbar above the drawing surface even for full-screen recordings.
             Hide();liveInk.Show();
@@ -1397,6 +1499,7 @@ class Bar:Window,Forms.IWin32Window {
     }
     bool BeginMove(){
         if(state!=AppState.Live&&state!=AppState.Paused)return false;
+        CloseMenu();
         move=new MoveSession(captureBox,state==AppState.Live);
         state=AppState.Moving;
         Hide();
@@ -1433,11 +1536,12 @@ class Bar:Window,Forms.IWin32Window {
         if(outline!=null){outline.Dispose();outline=null;}
     }
     void Reset(){
-        ShowActivated=true;eraserMode=false;
+        ShowActivated=true;
         CloseMenu();
         StopBarProbe();
         CloseOutline();
         CloseSelection();
+        SetTool(tool.With(InkInteraction.Draw));
         ReleaseFrozen();
         move=null;rec=null;captureBox=R.Empty;
         row.IsEnabled=true;UpdateTray();state=AppState.Idle;
@@ -1445,6 +1549,6 @@ class Bar:Window,Forms.IWin32Window {
     }
     void Fail(Exception e){
         string message=e.Message+(rec==null?"":"\n\nSession folder\n"+rec.dir);
-        Reset();MessageBox.Show(message,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning);
+        Reset();Modal(()=>MessageBox.Show(message,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning));
     }
 }

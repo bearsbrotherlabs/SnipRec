@@ -4,11 +4,6 @@
 
 # Generated test artifacts & logs
 test-output/
-bench-output/
-test.log
-menu-test.log
-bar.png
-menu.png
 *.wav
 *.mkv
 *.mp4

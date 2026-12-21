@@ -63,22 +63,17 @@ Run PowerShell from the repository root on Windows x64 with .NET Framework 4.8 a
 .\build.ps1
 ```
 
-**Smoke test** requires FFmpeg and records a small screen region. Run it on a clean test desktop. The script compiles the test, then the executable exercises recording, pause/resume and audio muxing. Check `test-output` and `test.log` for results.
+**Smoke test** requires FFmpeg and records a small screen region. Run it on a clean test desktop. The script compiles the test, then the executable exercises recording, pause/resume and audio muxing. Check `test-output\smoke.log` and `test-output` for results.
 
 ```powershell
 .\tests\smoke.ps1
 .\Smoke.exe
 ```
 
-**State-machine tests** cover capture fallback, movement, audio, annotations and window lifecycle. Compile the test entry point alongside the app sources and run it in an interactive Windows session.
+**State-machine tests** cover capture fallback, movement, audio, annotations, window lifecycle and embedded `NAudio.dll` loading. The runner builds into `%TEMP%` and runs on an isolated hidden desktop so it won't interrupt your screen (pass `-Visible` to run on the active desktop):
 
 ```powershell
-$fw = "$env:windir\Microsoft.NET\Framework64\v4.0.30319"
-$refs = "PresentationFramework.dll,WindowsBase.dll,PresentationCore.dll,System.Xaml.dll,System.Windows.Forms.dll,System.Drawing.dll,NAudio.dll,System.Web.Extensions.dll"
-& "$fw\csc.exe" /nologo /out:StateMachineTest.exe /main:StateMachineTest `
-    /lib:"$fw\WPF" /r:$refs tests\StateMachineTest.cs Bar.cs Selection.cs Recorder.cs Annotation.cs
-if ($LASTEXITCODE) { throw "Compilation failed" }
-.\StateMachineTest.exe
+.\tests\run.ps1
 ```
 
 ## License

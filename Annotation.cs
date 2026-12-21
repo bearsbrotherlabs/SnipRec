@@ -14,11 +14,23 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using G=System.Drawing;
 using R=System.Drawing.Rectangle;
 using Forms=System.Windows.Forms;
 
 enum InkShape { Freehand, Arrow, Box, Circle }
+enum InkInteraction { PassThrough, Draw, Erase }
+
+// The one description of what the pointer does to ink. Bar owns it; the ink windows only receive copies.
+struct InkToolState {
+    public readonly InkInteraction Interaction;
+    public readonly InkShape Shape;
+    public InkToolState(InkInteraction interaction,InkShape shape){Interaction=interaction;Shape=shape;}
+    public bool Active {get{return Interaction!=InkInteraction.PassThrough;}}
+    public bool Erasing {get{return Interaction==InkInteraction.Erase;}}
+    public InkToolState With(InkInteraction next){return new InkToolState(next,Shape);}
+}
 
 class InkStroke {
     public InkShape Shape=InkShape.Freehand;
@@ -226,14 +238,8 @@ sealed class FrozenScreen:IDisposable {
             return crop;
         }catch{crop.Dispose();throw;}
     }
-    public void CopyToClipboard(R box,IList<InkStroke> strokes,bool includeCursor=false){
-        using(var crop=RenderCrop(box,strokes,includeCursor)){
-            var image=Source(crop);
-            for(int i=0;;i++){
-                try{Clipboard.SetImage(image);Clipboard.Flush();return;}
-                catch(COMException){if(i>=7)throw;Forms.Application.DoEvents();System.Threading.Thread.Sleep(35);}
-            }
-        }
+    public BitmapSource RenderImage(R box,IList<InkStroke> strokes,bool includeCursor=false){
+        using(var crop=RenderCrop(box,strokes,includeCursor))return Source(crop);
     }
     public string SavePng(string folder,R box,IList<InkStroke> strokes,bool includeCursor=false){
         var dir=Directory.CreateDirectory(folder);
@@ -249,50 +255,88 @@ sealed class FrozenScreen:IDisposable {
     }
 }
 
+enum ClipboardCopyState { Idle, Copying, CopyPending }
+
+// Copies images one at a time. While another app holds the clipboard it retries on a timer, without pumping input.
+// A newer request replaces an unfinished one, whose callback is then dropped, so a stale image never lands last.
+sealed class ClipboardCopier {
+    class Request {
+        public BitmapSource Image;
+        public Action<Exception> Done;
+    }
+    const int MaxAttempts=8;
+    readonly Action<BitmapSource> write;
+    readonly DispatcherTimer retry=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(35)};
+    Request current,pending;
+    int attempts;
+    public ClipboardCopyState State {get;private set;}
+    public ClipboardCopier(Action<BitmapSource> write){
+        this.write=write;
+        retry.Tick+=(s,e)=>Attempt();
+    }
+    public static void WriteImage(BitmapSource image){Clipboard.SetImage(image);Clipboard.Flush();}
+    // Done receives null on success, normally before Copy returns.
+    public void Copy(BitmapSource image,Action<Exception> done){
+        var request=new Request{Image=image,Done=done};
+        if(State!=ClipboardCopyState.Idle){pending=request;State=ClipboardCopyState.CopyPending;return;}
+        current=request;attempts=0;State=ClipboardCopyState.Copying;
+        Attempt();
+    }
+    void Attempt(){
+        retry.Stop();
+        while(State!=ClipboardCopyState.Idle){
+            if(State==ClipboardCopyState.CopyPending){
+                current=pending;pending=null;attempts=0;State=ClipboardCopyState.Copying;
+            }
+            Exception error=null;
+            bool busy=false;
+            try{write(current.Image);}
+            catch(COMException ex){error=ex;busy=true;}
+            catch(Exception ex){error=ex;}
+            // COM can dispatch input during the write, so a newer request may already be waiting.
+            if(State==ClipboardCopyState.CopyPending)continue;
+            if(busy&&++attempts<MaxAttempts){retry.Start();return;}
+            var done=current.Done;
+            current=null;State=ClipboardCopyState.Idle;
+            done(error);
+            return;
+        }
+    }
+}
+
 class LiveInkOverlay:Window {
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h,int index);
     [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h,int index,int value);
     readonly List<InkStroke> strokes=new List<InkStroke>();
     InkStroke current;
     bool erasingDrag,erasedAny;
-    public bool Erasing {get;private set;}
-    InkShape shape;
+    public InkToolState Tool {get;private set;}
     Color color=Color.FromRgb(255,69,84);
     double scale;
     R box;
-    public bool Drawing {get;private set;}
     public bool HasStrokes {get{return strokes.Count!=0;}}
     public Action inkChanged;
     public LiveInkOverlay(){
         WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;AllowsTransparency=true;
         Background=Brushes.Transparent;Topmost=true;ShowInTaskbar=false;ShowActivated=false;
-        SourceInitialized+=(s,e)=>SetDrawing(Drawing);
+        SourceInitialized+=(s,e)=>SetTool(Tool);
     }
     public void SetBox(R next,double dpiScale){
         box=next;scale=dpiScale;
         Left=box.X/scale;Top=box.Y/scale;Width=box.Width/scale;Height=box.Height/scale;
         InvalidateVisual();
     }
-    public void SetDrawing(bool active){
-        Drawing=active;
-        if(!active && IsMouseCaptured)ReleaseMouseCapture();
-        UpdateCursor();
+    public void SetTool(InkToolState next){
+        Tool=next;
+        if(!next.Active && IsMouseCaptured)ReleaseMouseCapture();
+        Cursor=!next.Active?Cursors.Arrow:next.Erasing||next.Shape!=InkShape.Freehand?Cursors.Cross:Cursors.Pen;
         var h=new WindowInteropHelper(this).Handle;
         if(h!=IntPtr.Zero){
             const int exStyle=-20,transparent=0x20,toolWindow=0x80,noActivate=0x08000000;
             int style=GetWindowLong(h,exStyle)|toolWindow|noActivate;
-            SetWindowLong(h,exStyle,active?style&~transparent:style|transparent);
+            SetWindowLong(h,exStyle,next.Active?style&~transparent:style|transparent);
         }
         InvalidateVisual();
-    }
-    public void SetErasing(bool active){
-        Erasing=active;
-        UpdateCursor();
-        InvalidateVisual();
-    }
-    public void SetShape(InkShape next){shape=next;UpdateCursor();}
-    void UpdateCursor(){
-        Cursor=Drawing?(Erasing||shape!=InkShape.Freehand?Cursors.Cross:Cursors.Pen):Cursors.Arrow;
     }
     void StartErase(Point p){
         erasingDrag=true;erasedAny=false;
@@ -312,7 +356,7 @@ class LiveInkOverlay:Window {
     protected override void OnRender(DrawingContext d){
         base.OnRender(d);
         // Fully transparent pixels on a layered HWND cannot receive mouse input.
-        if(Drawing)d.DrawRectangle(new SolidColorBrush(Color.FromArgb(1,0,0,0)),null,new Rect(RenderSize));
+        if(Tool.Active)d.DrawRectangle(new SolidColorBrush(Color.FromArgb(1,0,0,0)),null,new Rect(RenderSize));
         foreach(var stroke in strokes)stroke.Draw(d,scale,box.X/scale,box.Y/scale);
     }
     void Append(Point p){
@@ -320,9 +364,9 @@ class LiveInkOverlay:Window {
         InvalidateVisual();
     }
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e){
-        if(!Drawing||!CaptureMouse())return;
-        if(Erasing){StartErase(e.GetPosition(this));return;}
-        current=new InkStroke{Color=color,Shape=shape};
+        if(!Tool.Active||!CaptureMouse())return;
+        if(Tool.Erasing){StartErase(e.GetPosition(this));return;}
+        current=new InkStroke{Color=color,Shape=Tool.Shape};
         strokes.Add(current);Append(e.GetPosition(this));
     }
     protected override void OnMouseMove(MouseEventArgs e){
@@ -378,10 +422,7 @@ static class Updater {
         if(!File.Exists(old))return;
         File.Delete(old);
     }
-    public static Task<UpdateResult> CheckAndApplyAsync(string currentVersion,string exePath){
-        return CheckAndApplyAsync(currentVersion,exePath,null);
-    }
-    internal static Task<UpdateResult> CheckAndApplyAsync(string currentVersion,string exePath,IProgress<string> progress){
+    internal static Task<UpdateResult> CheckAndApplyAsync(string currentVersion,string exePath,IProgress<BackgroundOperation> progress){
         return Task.Run(()=>{
             ServicePointManager.SecurityProtocol|=SecurityProtocolType.Tls12;
             using(var client=new WebClient()){
@@ -394,7 +435,7 @@ static class Updater {
                 if(!IsNewer(currentVersion,tag))return new UpdateResult{Status="Up to date (v"+currentVersion+")"};
                 var asset=(release.assets??new Asset[0]).FirstOrDefault(a=>a.name=="SnipRec.exe");
                 if(asset==null)throw new IOException("Release is missing SnipRec.exe.");
-                if(progress!=null)progress.Report("Updating…");
+                progress.Report(BackgroundOperation.ApplyingUpdate);
                 string next=exePath+".new",old=exePath+".old";
                 try{
                     if(string.IsNullOrEmpty(asset.browser_download_url)||!asset.browser_download_url.StartsWith("https://github.com/"+Repo+"/releases/download/",StringComparison.OrdinalIgnoreCase))

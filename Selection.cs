@@ -22,8 +22,8 @@ class Selection : Window {
     public R box;
     public Action changed, cancel, record, dismiss;
     public double scale;
-    public bool SnapDrawMode,EraserMode;
-    public InkShape PenShape {get;set;}
+    public bool SnapDrawMode;
+    public InkToolState Tool;
     public Color PenColor=Color.FromRgb(255,69,84);
     public Action inkChanged;
     BitmapSource backdrop;
@@ -83,7 +83,7 @@ class Selection : Window {
               (Math.Abs(p.Y-b.Top)<9?ResizeEdges.Top:Math.Abs(p.Y-b.Bottom)<9?ResizeEdges.Bottom:ResizeEdges.None);
         if(edges!=ResizeEdges.None)return DragKind.Resize;
         if(!b.Contains(p))return DragKind.Create;
-        return SnapDrawMode&&mode==SelectionMode.Adjust?(EraserMode?DragKind.Erase:DragKind.Draw):DragKind.Move;
+        return SnapDrawMode&&mode==SelectionMode.Adjust?(Tool.Erasing?DragKind.Erase:DragKind.Draw):DragKind.Move;
     }
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e){
         BeginDrag(e.GetPosition(this));
@@ -95,7 +95,7 @@ class Selection : Window {
     internal void StartDrag(SelectionDrag pending){
         drag=pending;
         if(drag.Kind==DragKind.Draw){
-            strokes.Add(new InkStroke{Color=PenColor,Shape=PenShape});
+            strokes.Add(new InkStroke{Color=PenColor,Shape=Tool.Shape});
             Append(drag.Anchor);
         }else if(drag.Kind==DragKind.Erase)EraseAt(drag.Anchor);
     }
@@ -146,7 +146,7 @@ class Selection : Window {
             ResizeEdges edges;
             var kind=Hit(p,out edges);
             if(kind==DragKind.Create||kind==DragKind.Erase)Cursor=Cursors.Cross;
-            else if(kind==DragKind.Draw)Cursor=PenShape==InkShape.Freehand?Cursors.Pen:Cursors.Cross;
+            else if(kind==DragKind.Draw)Cursor=Tool.Shape==InkShape.Freehand?Cursors.Pen:Cursors.Cross;
             else if(kind==DragKind.Move)Cursor=Cursors.SizeAll;
             else switch(edges){
                 case ResizeEdges.Left:case ResizeEdges.Right:Cursor=Cursors.SizeWE;break;
