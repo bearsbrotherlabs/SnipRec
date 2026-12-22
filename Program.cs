@@ -2,10 +2,10 @@ using System;
 using System.IO;
 using System.Reflection;
 
-// Entry point. NAudio.dll is embedded in SnipRec.exe as a resource so the app ships as a single file.
+// Entry point. NAudio.dll is embedded in SnapJaw.exe as a resource so the app ships as a single file.
 // A loose NAudio.dll next to the exe (older installs) still wins, since the runtime probes the folder first.
 static class Program {
-    const string NAudioResource="SnipRec.NAudio.dll";
+    const string NAudioResource="SnapJaw.NAudio.dll";
     static Assembly naudio;
 
     [STAThread] static void Main(){

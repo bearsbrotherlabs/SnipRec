@@ -204,7 +204,7 @@ class SegmentRecord {
 }
 
 class Recorder {
-    public static string Folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),"SnipRec");
+    public static string Folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),"SnapJaw");
     public string dir;
     static CaptureTier maxTier=CaptureTier.DdaNvenc;
     readonly List<SegmentRecord> segments=new List<SegmentRecord>();
@@ -232,7 +232,7 @@ class Recorder {
         }
     }
     static string ffmpegPath;
-    // Looks next to SnipRec, on the live Machine/User PATH (so a fresh install counts without a restart),
+    // Looks next to SnapJaw, on the live Machine/User PATH (so a fresh install counts without a restart),
     // and in winget's Links and Gyan.FFmpeg package folders (per-user and machine-wide).
     public static string FindFfmpeg(){
         if(ffmpegPath!=null&&File.Exists(ffmpegPath))return ffmpegPath;
@@ -277,7 +277,7 @@ class Recorder {
         catch(System.ComponentModel.Win32Exception ex){
             p.Dispose();
             if(ex.NativeErrorCode!=2 && ex.NativeErrorCode!=3)throw;
-            throw new FileNotFoundException("SnipRec could not find ffmpeg.exe. Press Record again to install it, or add FFmpeg's bin folder to PATH.",ex);
+            throw new FileNotFoundException("SnapJaw could not find ffmpeg.exe. Press Record again to install it, or add FFmpeg's bin folder to PATH.",ex);
         }
         p.ErrorDataReceived+=(s,e)=>{
             if(observe!=null)observe(e.Data);
@@ -454,7 +454,7 @@ class Recorder {
         }
         File.WriteAllLines(Path.Combine(dir,"clips.txt"),list);
         Finish(Run("-f concat -safe 0 -i clips.txt -c copy -movflags +faststart result.mp4"));
-        string output=Path.Combine(Folder,"SnipRec "+DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss-fff")+".mp4");
+        string output=Path.Combine(Folder,"SnapJaw "+DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss-fff")+".mp4");
         File.Move(Path.Combine(dir,"result.mp4"),output);
         string warning="Saved MP4, but could not delete "+dir+": ";
         try{Directory.Delete(dir,true);}

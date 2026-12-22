@@ -243,7 +243,7 @@ sealed class FrozenScreen:IDisposable {
     }
     public string SavePng(string folder,R box,IList<InkStroke> strokes,bool includeCursor=false){
         var dir=Directory.CreateDirectory(folder);
-        var file=Path.Combine(dir.FullName,"SnipRec "+DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss-fff",System.Globalization.CultureInfo.InvariantCulture)+".png");
+        var file=Path.Combine(dir.FullName,"SnapJaw "+DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss-fff",System.Globalization.CultureInfo.InvariantCulture)+".png");
         using(var crop=RenderCrop(box,strokes,includeCursor))crop.Save(file,ImageFormat.Png);
         return file;
     }
@@ -397,11 +397,11 @@ class UpdateResult {
 }
 
 static class Updater {
-    const string Repo="bearsbrotherlabs/SnipRec";
+    const string Repo="bearsbrotherlabs/SnapJaw";
     class Release {
         public string tag_name {get;set;}
         public Asset[] assets {get;set;}
-        public Asset Executable {get{return assets==null?null:assets.FirstOrDefault(a=>a!=null&&a.name=="SnipRec.exe");}}
+        public Asset Executable {get{return assets==null?null:assets.FirstOrDefault(a=>a!=null&&a.name=="SnapJaw.exe");}}
     }
     class Asset {
         public string name {get;set;}
@@ -425,7 +425,7 @@ static class Updater {
     }
     static string DownloadRelease(WebClient client){
         ServicePointManager.SecurityProtocol|=SecurityProtocolType.Tls12;
-        client.Headers[HttpRequestHeader.UserAgent]="SnipRec";
+        client.Headers[HttpRequestHeader.UserAgent]="SnapJaw";
         return client.DownloadString("https://api.github.com/repos/"+Repo+"/releases/latest");
     }
     static Release NewerRelease(string currentVersion,string json){
@@ -449,23 +449,23 @@ static class Updater {
                 var release=NewerRelease(currentVersion,DownloadRelease(client));
                 if(release==null)return new UpdateResult{Status="Up to date (v"+currentVersion+")"};
                 var asset=release.Executable;
-                if(asset==null)throw new IOException("Release is missing SnipRec.exe.");
+                if(asset==null)throw new IOException("Release is missing SnapJaw.exe.");
                 progress.Report(BackgroundOperation.ApplyingUpdate);
                 string next=exePath+".new",old=exePath+".old";
                 try{
                     if(string.IsNullOrEmpty(asset.browser_download_url)||!asset.browser_download_url.StartsWith("https://github.com/"+Repo+"/releases/download/",StringComparison.OrdinalIgnoreCase))
                         throw new IOException("Unexpected release URL.");
                     client.DownloadFile(asset.browser_download_url,next);
-                    if(System.Reflection.AssemblyName.GetAssemblyName(next).Name!="SnipRec")
+                    if(System.Reflection.AssemblyName.GetAssemblyName(next).Name!="SnapJaw")
                         throw new IOException("Unexpected update executable.");
                     CleanupOld(exePath);
                     File.Move(exePath,old);
                     try{
                         File.Move(next,exePath);
                         var start=new ProcessStartInfo(exePath,"--tray"){UseShellExecute=false};
-                        using(var self=Process.GetCurrentProcess())start.EnvironmentVariables["SNIPREC_UPDATE_PID"]=self.Id.ToString();
+                        using(var self=Process.GetCurrentProcess())start.EnvironmentVariables["SNAPJAW_UPDATE_PID"]=self.Id.ToString();
                         using(var child=Process.Start(start)){
-                            if(child==null)throw new IOException("Unable to restart SnipRec.");
+                            if(child==null)throw new IOException("Unable to restart SnapJaw.");
                         }
                     }catch(Exception ex){
                         try{
@@ -487,11 +487,11 @@ static class Updater {
     }
     public static void WaitForPrevious(){
         int pid;
-        if(!int.TryParse(Environment.GetEnvironmentVariable("SNIPREC_UPDATE_PID"),out pid))return;
-        Environment.SetEnvironmentVariable("SNIPREC_UPDATE_PID",null);
+        if(!int.TryParse(Environment.GetEnvironmentVariable("SNAPJAW_UPDATE_PID"),out pid))return;
+        Environment.SetEnvironmentVariable("SNAPJAW_UPDATE_PID",null);
         try{
             using(var parent=Process.GetProcessById(pid))
-                if(!parent.WaitForExit(10000))throw new TimeoutException("The previous SnipRec instance did not exit within 10 seconds. Close it and restart SnipRec.");
+                if(!parent.WaitForExit(10000))throw new TimeoutException("The previous SnapJaw instance did not exit within 10 seconds. Close it and restart SnapJaw.");
         }catch(ArgumentException){}
     }
 }

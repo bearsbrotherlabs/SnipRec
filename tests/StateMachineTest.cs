@@ -174,11 +174,11 @@ class StateMachineTest {
         Check(Bar.FormatHotkey(6,32)=="Ctrl + Shift + Space","default shortcut");
         Check(Bar.FormatHotkey(6,82)=="Ctrl + Shift + R"&&Bar.FormatHotkey(1,120)=="Alt + F9","custom shortcut");
         Check(Updater.IsNewer("V1.1.0","v1.10.0"),"numeric versions");
-        const string release="{\"tag_name\":\"0.98\",\"assets\":[{\"name\":\"notes\"},{\"name\":\"SnipRec.exe\"}]}";
+        const string release="{\"tag_name\":\"0.98\",\"assets\":[{\"name\":\"notes\"},{\"name\":\"SnapJaw.exe\"}]}";
         Check(Updater.AvailableVersion("0.97",release)=="v0.98","normalized update with executable");
         Check(Updater.AvailableVersion("0.98",release)==null,"current release");
         Check(Updater.AvailableVersion("0.99",release)==null,"older release");
-        Check(Updater.AvailableVersion("0.97",release.Replace("SnipRec.exe","other.exe"))==null,"missing executable");
+        Check(Updater.AvailableVersion("0.97",release.Replace("SnapJaw.exe","other.exe"))==null,"missing executable");
         Check(Updater.AvailableVersion("0.97","{\"tag_name\":\"v0.98\"}")==null,"no release assets");
         Check(!Updater.IsNewer("1.1.0","v1.1.0")&&!Updater.IsNewer("1.1.0","bad")&&!Updater.IsNewer("v2.0","1.9"),"ignore older or invalid");
         var v=Forms.SystemInformation.VirtualScreen;
@@ -580,7 +580,7 @@ class StateMachineTest {
         Set(first,"pixelsWithCursor",pointerPixels);
         var screen=Forms.SystemInformation.VirtualScreen;
         pointerPixels.SetPixel(box.X-screen.X+5,box.Y-screen.Y+5,System.Drawing.Color.Red);
-        string snapSettings=Path.Combine(Path.GetTempPath(),"sniprec-snap-pointer-"+Guid.NewGuid().ToString("N")+".txt");
+        string snapSettings=Path.Combine(Path.GetTempPath(),"snapjaw-snap-pointer-"+Guid.NewGuid().ToString("N")+".txt");
         Set(bar,"settingsFile",snapSettings);
         Set(bar,"snapCursor",false);
         bool recordCursor=Get<bool>(bar,"cursor");
@@ -829,7 +829,7 @@ class StateMachineTest {
         float pf=AudioDevices.MeasurePeak(f32,4,WaveFormat.CreateIeeeFloatWaveFormat(48000,1));
         Check(Math.Abs(pf-0.25f)<0.001f,"float32 peak");
         var b=(Bar)FormatterServices.GetUninitializedObject(typeof(Bar));
-        string tmp=Path.Combine(Path.GetTempPath(),"sniprec-mic-pref-"+Guid.NewGuid().ToString("N")+".txt");
+        string tmp=Path.Combine(Path.GetTempPath(),"snapjaw-mic-pref-"+Guid.NewGuid().ToString("N")+".txt");
         try{
             Set(b,"settingsFile",tmp);
             Set(b,"mic",true);Set(b,"system",false);Set(b,"cursor",true);Set(b,"fps",60);Set(b,"delay",3);Set(b,"showTray",true);

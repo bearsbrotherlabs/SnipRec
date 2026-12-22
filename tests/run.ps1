@@ -10,7 +10,7 @@ $refs = 'PresentationFramework.dll,WindowsBase.dll,PresentationCore.dll,System.X
 
 if (!(Test-Path (Join-Path $repoRoot 'NAudio.dll'))) { throw 'Missing NAudio.dll' }
 
-$workDir = Join-Path $env:TEMP ('SnipRec-test-' + [guid]::NewGuid().ToString('N'))
+$workDir = Join-Path $env:TEMP ('SnapJaw-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $workDir | Out-Null
 
 try {
@@ -93,7 +93,7 @@ public static class HiddenDesktopRunner {
     static extern bool CloseHandle(IntPtr hObject);
 
     public static int Run(string exePath, string workDir, out string output) {
-        string deskName = "SnipRecTest_" + Guid.NewGuid().ToString("N");
+        string deskName = "SnapJawTest_" + Guid.NewGuid().ToString("N");
         IntPtr hDesk = CreateDesktop(deskName, IntPtr.Zero, IntPtr.Zero, 0, GENERIC_ALL, IntPtr.Zero);
         if (hDesk == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
 
@@ -170,7 +170,7 @@ class EmbedProbe {
 
     $probeExe = Join-Path $embedDir 'EmbedProbe.exe'
     & $csc /nologo /out:$probeExe /main:EmbedProbe `
-        /resource:"$(Join-Path $repoRoot 'NAudio.dll'),SnipRec.NAudio.dll" `
+        /resource:"$(Join-Path $repoRoot 'NAudio.dll'),SnapJaw.NAudio.dll" `
         /r:"$(Join-Path $repoRoot 'NAudio.dll')" `
         /lib:"$framework\WPF" /r:$refs `
         $probeCs `

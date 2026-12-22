@@ -1,25 +1,25 @@
 ﻿<p align="center">
-  <img src="assets/icon.png" width="96" alt="SnipRec icon">
+  <img src="assets/icon.png" width="96" alt="SnapJaw icon">
 </p>
-<h1 align="center">SnipRec</h1>
+<h1 align="center">SnapJaw</h1>
 <p align="center"><strong>Lightweight Windows screenshot &amp; screen recorder with instant annotations.</strong></p>
 <p align="center">
-  <a href="https://github.com/bearsbrotherlabs/SnipRec/releases/latest"><img alt="Release v0.98" src="https://img.shields.io/badge/Release-v0.98-68E6C3?style=flat-square"></a>
+  <a href="https://github.com/bearsbrotherlabs/SnapJaw/releases/latest"><img alt="Release v0.98" src="https://img.shields.io/badge/Release-v0.98-68E6C3?style=flat-square"></a>
   <img alt="Platform Windows 10/11 x64" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-3578D4?style=flat-square">
   <a href="LICENSE"><img alt="License Apache 2.0" src="https://img.shields.io/badge/License-Apache%202.0-58657A?style=flat-square"></a>
 </p>
 
 ![Snap mode with a selected dashboard, a circled change, a boxed metric and an arrow pointing to a traffic peak](assets/snap-showcase.png)
 
-## Why SnipRec?
+## Why SnapJaw?
 
 - **Instant Snap mode.** The screen freezes when you start a Snap. Drag to crop, mark it up, then paste. Every crop and edit updates the clipboard. Include the pointer, save a PNG, or set a one-shot delay of 1, 3, 5 or 10 seconds to catch a menu.
-- **Region recording at 30 or 60 fps.** Drag the mint grip to move the frame mid-recording. Pause to resize with the handles, then resume. SnipRec combines the segments into one MP4 and pads smaller segments to fit.
+- **Region recording at 30 or 60 fps.** Drag the mint grip to move the frame mid-recording. Pause to resize with the handles, then resume. SnapJaw combines the segments into one MP4 and pads smaller segments to fit.
 - **Annotations in Snap and live video.** Draw freehand, drag an arrow from tail to tip, or outline a box or circle. Hold `Shift` to constrain shapes. Choose red, blue, black or a custom color, then erase individual strokes, undo or clear all.
 - **System audio and microphone.** Record desktop sound through WASAPI loopback. Use the mic picker’s live level meters to check your input before recording.
 - **Lightweight, single-file, with one-click updates.** A single native Windows executable built on .NET Framework 4.8 with NAudio embedded inside. Customize the global capture shortcut in Settings and choose **Check for updates** to update from GitHub Releases. No background telemetry.
 
-For video, SnipRec first tries zero-copy GPU capture with `ddagrab` + `h264_nvenc`. It falls back to `ddagrab` + `libx264`, then `gdigrab` + `libx264`.
+For video, SnapJaw first tries zero-copy GPU capture with `ddagrab` + `h264_nvenc`. It falls back to `ddagrab` + `libx264`, then `gdigrab` + `libx264`.
 
 ## Toolbar & controls
 
@@ -37,9 +37,9 @@ Pick a drawing tool in **Shapes**. Open **Settings** to change the capture short
 
 **Windows 10 or 11 x64** · .NET Framework 4.8
 
-1. Download `SnipRec.exe` from the [latest release](https://github.com/bearsbrotherlabs/SnipRec/releases/latest). No extra DLLs or installer required.
-2. Launch `SnipRec.exe`, drag to select a region and choose **Snap** or **Record**. Press `Enter` to save the PNG or start recording.
-3. **Snap works out of the box.** Video recording uses FFmpeg: if `ffmpeg.exe` isn't already installed, SnipRec offers a one-click `winget` install the first time you hit **Record**.
+1. Download `SnapJaw.exe` from the [latest release](https://github.com/bearsbrotherlabs/SnapJaw/releases/latest). No extra DLLs or installer required.
+2. Launch `SnapJaw.exe`, drag to select a region and choose **Snap** or **Record**. Press `Enter` to save the PNG or start recording.
+3. **Snap works out of the box.** Video recording uses FFmpeg: if `ffmpeg.exe` isn't already installed, SnapJaw offers a one-click `winget` install the first time you hit **Record**.
 
 ## Keyboard shortcuts
 
@@ -57,7 +57,7 @@ Pick a drawing tool in **Shapes**. Open **Settings** to change the capture short
 
 ## Build & test from source
 
-Run PowerShell from the repository root on Windows x64 with .NET Framework 4.8 and `NAudio.dll` present. Exit SnipRec before rebuilding or testing.
+Run PowerShell from the repository root on Windows x64 with .NET Framework 4.8 and `NAudio.dll` present. Exit SnapJaw before rebuilding or testing.
 
 ```powershell
 .\build.ps1
@@ -78,6 +78,6 @@ Run PowerShell from the repository root on Windows x64 with .NET Framework 4.8 a
 
 ## License
 
-SnipRec is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+SnapJaw is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
 
 NAudio 1.10.0 is distributed under the [Microsoft Public License (Ms-PL)](NAudio-License.txt).

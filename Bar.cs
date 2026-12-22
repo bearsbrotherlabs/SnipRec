@@ -272,7 +272,7 @@ class Bar:Window,Forms.IWin32Window {
         return string.Join(" + ",parts);
     }
     void UpdateTray(){
-        tray.Text="SnipRec · "+ShortcutText;
+        tray.Text="SnapJaw · "+ShortcutText;
         tray.ContextMenuStrip.Items[0].Text="Capture / Stop   "+ShortcutText;
     }
     void RestoreHotkey(){
@@ -345,13 +345,13 @@ class Bar:Window,Forms.IWin32Window {
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     internal static void Run(){
         try{Updater.WaitForPrevious();}
-        catch(TimeoutException ex){MessageBox.Show(ex.Message,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning);return;}
+        catch(TimeoutException ex){MessageBox.Show(ex.Message,"SnapJaw",MessageBoxButton.OK,MessageBoxImage.Warning);return;}
         string cleanupError=null;
         try{Updater.CleanupOld(Forms.Application.ExecutablePath);}
-        catch(Exception ex){cleanupError="Could not remove the previous SnipRec executable: "+ex.Message;}
+        catch(Exception ex){cleanupError="Could not remove the previous SnapJaw executable: "+ex.Message;}
         bool first;
-        using(var mutex=new System.Threading.Mutex(true,"Local\\SnipRecApp",out first))
-        using(var signal=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,"Local\\SnipRecShow")){
+        using(var mutex=new System.Threading.Mutex(true,"Local\\SnapJawApp",out first))
+        using(var signal=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,"Local\\SnapJawShow")){
             if(!first){signal.Set();return;}
             var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
             var bar=new Bar();
@@ -384,19 +384,19 @@ class Bar:Window,Forms.IWin32Window {
         error=null;
         try{
             using(var k=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey,false))
-                enabled=k!=null && k.GetValue("SnipRec")!=null;
+                enabled=k!=null && k.GetValue("SnapJaw")!=null;
             return true;
         }catch(Exception ex){error=ex.Message;return false;}
     }
     void SetStartup(bool on){
         try{
             using(var k=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey)){
-                if(on)k.SetValue("SnipRec","\""+Forms.Application.ExecutablePath+"\" --tray");
-                else k.DeleteValue("SnipRec",false);
+                if(on)k.SetValue("SnapJaw","\""+Forms.Application.ExecutablePath+"\" --tray");
+                else k.DeleteValue("SnapJaw",false);
             }
         }catch(Exception ex){Warn("Could not update Windows startup: "+ex.Message);}
     }
-    string settingsFile=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SnipRec","settings.txt");
+    string settingsFile=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SnapJaw","settings.txt");
     string startupWarning;
     void LoadSettings(){
         startupWarning=null;snapCursor=false;
@@ -460,14 +460,14 @@ class Bar:Window,Forms.IWin32Window {
         hwnd=new WindowInteropHelper(this).EnsureHandle();
         HwndSource.FromHwnd(hwnd).AddHook(Hook);
         excluded=SetWindowDisplayAffinity(hwnd,0x11);
-        tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath),Text="SnipRec",Visible=showTray};
+        tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath),Text="SnapJaw",Visible=showTray};
         tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)Shortcut();};
         tray.BalloonTipClicked+=(s,e)=>Open();
         var m=new Forms.ContextMenuStrip();
         m.Items.Add("Capture / Stop",null,(s,e)=>Shortcut());
         m.Items.Add("Pause / Resume",null,(s,e)=>Pause());
         m.Items.Add("Open save folder",null,(s,e)=>Open());
-        m.Items.Add("Exit SnipRec",null,(s,e)=>RequestExit());
+        m.Items.Add("Exit SnapJaw",null,(s,e)=>RequestExit());
         tray.ContextMenuStrip=m;UpdateTray();
         Application.Current.Exit+=(s,e)=>{HideCopyToast();if(copyToast!=null)copyToast.Close();StopMenuProbes();StopBarProbe();ReleaseFrozen();CloseOutline();
             for(int id=1;id<=3;id++)UnregisterHotKey(hwnd,id);
@@ -485,7 +485,7 @@ class Bar:Window,Forms.IWin32Window {
     void RequestExit(){
         if(CanExit)Application.Current.Shutdown();
         else if(dialogOpen)return;
-        else if(background==BackgroundOperation.ApplyingUpdate)Notify("SnipRec is updating and will restart by itself.");
+        else if(background==BackgroundOperation.ApplyingUpdate)Notify("SnapJaw is updating and will restart by itself.");
         else Modal(()=>MessageBox.Show("Stop and save your recording before exiting."));
     }
     T Modal<T>(Func<T> show){
@@ -522,10 +522,10 @@ class Bar:Window,Forms.IWin32Window {
         items.Children.Add(note);
     }
     void Warn(string msg){
-        if(tray!=null&&tray.Visible)tray.ShowBalloonTip(4500,"SnipRec",msg,Forms.ToolTipIcon.Warning);
-        else if(hwnd!=IntPtr.Zero)Modal(()=>MessageBox.Show(msg,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning));
+        if(tray!=null&&tray.Visible)tray.ShowBalloonTip(4500,"SnapJaw",msg,Forms.ToolTipIcon.Warning);
+        else if(hwnd!=IntPtr.Zero)Modal(()=>MessageBox.Show(msg,"SnapJaw",MessageBoxButton.OK,MessageBoxImage.Warning));
     }
-    void Notify(string msg){if(tray!=null&&tray.Visible)tray.ShowBalloonTip(3500,"SnipRec",msg,Forms.ToolTipIcon.Info);}
+    void Notify(string msg){if(tray!=null&&tray.Visible)tray.ShowBalloonTip(3500,"SnapJaw",msg,Forms.ToolTipIcon.Info);}
     void Open(){
         if(InputBlocked)return;
         if(Choosing)Cancel();
@@ -535,7 +535,7 @@ class Bar:Window,Forms.IWin32Window {
     void Shortcut(){if(InputBlocked)return;if(state==AppState.Idle)Begin();else if(state==AppState.Live||state==AppState.Paused||state==AppState.Moving)Stop();else Cancel();}
     public void Begin(){
         if(state!=AppState.Idle||InputBlocked)return;
-        if(background==BackgroundOperation.ApplyingUpdate){Notify("SnipRec is updating and will restart by itself.");return;}
+        if(background==BackgroundOperation.ApplyingUpdate){Notify("SnapJaw is updating and will restart by itself.");return;}
         HideCopyToast();
         SetTool(tool.With(InkInteraction.Draw));
         mode=CaptureMode.Snap;
@@ -644,16 +644,16 @@ class Bar:Window,Forms.IWin32Window {
     }
     void CopyAndDismiss(){CopySnapToClipboard(true,true);}
     // True when recording can go ahead. Otherwise offers a one-time winget install of FFmpeg,
-    // but only when no ffmpeg.exe exists anywhere SnipRec can find it (PATH, winget folders, next to the exe).
+    // but only when no ffmpeg.exe exists anywhere SnapJaw can find it (PATH, winget folders, next to the exe).
     bool EnsureFfmpeg(){
         if(Recorder.FindFfmpeg()!=null)return true;
         if(background==BackgroundOperation.InstallingFfmpeg){Notify("FFmpeg is still installing. Try again when it finishes.");return false;}
         string winget=FindWinget();
         if(winget==null){
-            Modal(()=>MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet, and Windows Package Manager (winget) wasn't found to install it automatically.\n\nInstall FFmpeg from ffmpeg.org and add it to PATH, then try again. Snaps work without it.","SnipRec",MessageBoxButton.OK,MessageBoxImage.Information));
+            Modal(()=>MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet, and Windows Package Manager (winget) wasn't found to install it automatically.\n\nInstall FFmpeg from ffmpeg.org and add it to PATH, then try again. Snaps work without it.","SnapJaw",MessageBoxButton.OK,MessageBoxImage.Information));
             return false;
         }
-        var answer=Modal(()=>MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet.\n\nInstall it now? A window will open and show the progress (about 100 MB). Snaps work without it.","SnipRec",MessageBoxButton.YesNo,MessageBoxImage.Question));
+        var answer=Modal(()=>MessageBox.Show(this,"Video recording needs FFmpeg, a free tool that isn't installed yet.\n\nInstall it now? A window will open and show the progress (about 100 MB). Snaps work without it.","SnapJaw",MessageBoxButton.YesNo,MessageBoxImage.Question));
         if(answer!=MessageBoxResult.Yes)return false;
         Cancel(); // get the full-screen selection out of the way so the install window is visible
         InstallFfmpeg(winget);
@@ -1052,7 +1052,7 @@ class Bar:Window,Forms.IWin32Window {
             binding=false;
             if(mods==6&&(vk==0x50||vk==0x44)){
                 RestoreHotkey();
-                Warn(FormatHotkey(mods,vk)+" is reserved for SnipRec.");
+                Warn(FormatHotkey(mods,vk)+" is reserved for SnapJaw.");
             }else if(!RebindHotkey(mods,vk))Warn(FormatHotkey(mods,vk)+" is already in use.");
             text.Text=ShortcutText;
         };
@@ -1127,7 +1127,7 @@ class Bar:Window,Forms.IWin32Window {
         var grid=new Grid{Margin=new Thickness(2,0,2,2)};
         grid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
         grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-        HelpRow(grid,0,ShortcutText,"Open SnipRec / Stop recording");
+        HelpRow(grid,0,ShortcutText,"Open SnapJaw / Stop recording");
         HelpRow(grid,1,"Enter","Save Snap / Start recording");
         HelpRow(grid,2,"Ctrl + S","Save Snap as PNG");
         HelpRow(grid,3,"Ctrl + Z","Undo last stroke");
@@ -1165,8 +1165,8 @@ class Bar:Window,Forms.IWin32Window {
         bool enabled;
         string error;
         if(!TryGetStartup(out enabled,out error))ErrorNote(settingsBody,"Could not read Windows startup: "+error);
-        else SettingRow(settingsBody,"Start with Windows","Launch SnipRec in the background when you sign in",GetStartup,SetStartup);
-        SettingRow(settingsBody,"Show in system tray","Show the SnipRec icon in the taskbar notification area",()=>showTray,on=>{showTray=on;if(tray!=null)tray.Visible=on;SaveSettings();});
+        else SettingRow(settingsBody,"Start with Windows","Launch SnapJaw in the background when you sign in",GetStartup,SetStartup);
+        SettingRow(settingsBody,"Show in system tray","Show the SnapJaw icon in the taskbar notification area",()=>showTray,on=>{showTray=on;if(tray!=null)tray.Visible=on;SaveSettings();});
         ShortcutRow(settingsBody);
         settingsBody.Children.Add(Label("Save folder",Mint,12));
         foreach(var kind in new[]{SaveLocationKind.Snaps,SaveLocationKind.Downloads,SaveLocationKind.Custom}){
@@ -1342,7 +1342,7 @@ class Bar:Window,Forms.IWin32Window {
             ModePill();
             if(state==AppState.Selecting){
                 if(mode==CaptureMode.Snap){
-                    row.Children.Add(Label("SnipRec",Mint,16));Divider();
+                    row.Children.Add(Label("SnapJaw",Mint,16));Divider();
                     row.Children.Add(Label("Drag to select an area",Brushes.White));
                     Divider();SnapOptions();
                 }else{
@@ -1500,7 +1500,7 @@ class Bar:Window,Forms.IWin32Window {
     void StartSegment(){
         state=AppState.Live;
         Build();
-        string tip="SnipRec · Recording · "+ShortcutText+" to stop";
+        string tip="SnapJaw · Recording · "+ShortcutText+" to stop";
         tray.Text=tip.Length<=63?tip:"Recording · "+ShortcutText;
         pendingProbeDisposals.RemoveAll(t=>t.IsCompleted);
         if(pendingProbeDisposals.Count>0)Task.WaitAll(pendingProbeDisposals.ToArray(),500);
@@ -1535,7 +1535,7 @@ class Bar:Window,Forms.IWin32Window {
     }
     void ShowPaused(){
         state=AppState.Paused;
-        tray.Text="SnipRec · Paused";
+        tray.Text="SnapJaw · Paused";
         ShowSelection(SelectionMode.PausedHandles);
         Build();
     }
@@ -1596,6 +1596,6 @@ class Bar:Window,Forms.IWin32Window {
     }
     void Fail(Exception e){
         string message=e.Message+(rec==null?"":"\n\nSession folder\n"+rec.dir);
-        Reset();Modal(()=>MessageBox.Show(message,"SnipRec",MessageBoxButton.OK,MessageBoxImage.Warning));
+        Reset();Modal(()=>MessageBox.Show(message,"SnapJaw",MessageBoxButton.OK,MessageBoxImage.Warning));
     }
 }
