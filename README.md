@@ -4,7 +4,7 @@
 <h1 align="center">SnipRec</h1>
 <p align="center"><strong>Lightweight Windows screenshot &amp; screen recorder with instant annotations.</strong></p>
 <p align="center">
-  <a href="https://github.com/bearsbrotherlabs/SnipRec/releases/latest"><img alt="Release v0.97" src="https://img.shields.io/badge/Release-v0.97-68E6C3?style=flat-square"></a>
+  <a href="https://github.com/bearsbrotherlabs/SnipRec/releases/latest"><img alt="Release v0.98" src="https://img.shields.io/badge/Release-v0.98-68E6C3?style=flat-square"></a>
   <img alt="Platform Windows 10/11 x64" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-3578D4?style=flat-square">
   <a href="LICENSE"><img alt="License Apache 2.0" src="https://img.shields.io/badge/License-Apache%202.0-58657A?style=flat-square"></a>
 </p>

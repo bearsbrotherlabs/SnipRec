@@ -239,7 +239,7 @@ class Bar:Window,Forms.IWin32Window {
     ColorPickerPopover picker;
     Border customRing;
     bool dismissingPicker;
-    public const string AppVersion="0.97";
+    public const string AppVersion="0.98";
     IntPtr Forms.IWin32Window.Handle {get{return hwnd;}}
     CaptureMode mode;
     FrozenScreen frozen;
@@ -253,6 +253,9 @@ class Bar:Window,Forms.IWin32Window {
     uint hotkeyMods=6,hotkeyVk=0x20;
     bool binding,dialogOpen;
     BackgroundOperation background;
+    string availableUpdateVersion;
+    int manualUpdateChecks;
+    Border settingsGear,updateDot,updateButton;
     TextBlock updateLabel;
     string updateStatus="Check for updates";
     Color penColor=Color.FromRgb(255,69,84),customColor=Color.FromRgb(250,188,54);
@@ -352,6 +355,12 @@ class Bar:Window,Forms.IWin32Window {
             if(!first){signal.Set();return;}
             var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
             var bar=new Bar();
+            var updateTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(20)};
+            updateTimer.Tick+=(s,e)=>{
+                updateTimer.Interval=TimeSpan.FromHours(24);
+                bar.CheckUpdatesSilently();
+            };
+            updateTimer.Start();
             if(cleanupError!=null)bar.Warn(cleanupError);
             System.Threading.ThreadPool.RegisterWaitForSingleObject(signal,(o,b)=>bar.Dispatcher.BeginInvoke(new Action(bar.Begin)),null,-1,false);
             if(Array.IndexOf(Environment.GetCommandLineArgs(),"--tray")<0)bar.Begin();
@@ -787,7 +796,7 @@ class Bar:Window,Forms.IWin32Window {
     void CloseMenu(){
         if(picker!=null){var p=picker;picker=null;p.Close();}
         if(binding){binding=false;RestoreHotkey();}
-        openMenu=null;updateLabel=null;
+        openMenu=null;updateLabel=null;updateButton=null;
         StopMenuProbes();
         if(menu!=null){var m=menu;menu=null;m.Dismiss();}
         SyncBarProbe();
@@ -1048,21 +1057,47 @@ class Bar:Window,Forms.IWin32Window {
             text.Text=ShortcutText;
         };
     }
+    async void CheckUpdatesSilently(){
+        if(background!=BackgroundOperation.None||availableUpdateVersion!=null)return;
+        int generation=manualUpdateChecks;
+        string version;
+        try{version=await Updater.CheckLatestVersionAsync(AppVersion);}
+        catch(Exception){return;} // A failed automatic check can wait until tomorrow.
+        // A manual check may have completed while the request was in flight.
+        if(generation!=manualUpdateChecks||background!=BackgroundOperation.None||version==null)return;
+        availableUpdateVersion=version;
+        RefreshUpdateControls();
+    }
+    void RefreshUpdateControls(){
+        bool available=availableUpdateVersion!=null;
+        if(settingsGear!=null){
+            settingsGear.ToolTip=available?"Settings ("+availableUpdateVersion+" available)":"Settings";
+            updateDot.Visibility=available?Visibility.Visible:Visibility.Collapsed;
+        }
+        if(updateButton!=null){
+            bool offer=available&&background!=BackgroundOperation.CheckingUpdate&&background!=BackgroundOperation.ApplyingUpdate;
+            updateLabel.Text=offer?"Update to "+availableUpdateVersion:updateStatus;
+            updateLabel.Foreground=offer?Dark:Mint;
+            updateButton.Background=offer?Mint:Paint("1D3938");
+        }
+    }
     void UpdateStatus(string message){
         updateStatus=message;
-        if(updateLabel!=null)updateLabel.Text=message;
+        RefreshUpdateControls();
     }
     async void CheckUpdates(){
         if(background==BackgroundOperation.InstallingFfmpeg)Notify("Wait for the FFmpeg install to finish before updating.");
         if(background!=BackgroundOperation.None)return;
+        manualUpdateChecks++;
         background=BackgroundOperation.CheckingUpdate;UpdateStatus("Checking…");
         try{
-            var progress=new Progress<BackgroundOperation>(next=>{background=next;UpdateStatus("Updating…");});
+            var progress=new Progress<BackgroundOperation>(next=>{background=next;availableUpdateVersion=null;UpdateStatus("Updating…");});
             var result=await Updater.CheckAndApplyAsync(AppVersion,Forms.Application.ExecutablePath,progress);
+            availableUpdateVersion=null;
             UpdateStatus(result.Status);
             if(result.Shutdown)Application.Current.Shutdown();
         }catch(Exception e){UpdateStatus(e.Message);}
-        finally{background=BackgroundOperation.None;}
+        finally{background=BackgroundOperation.None;RefreshUpdateControls();}
     }
     void HelpRow(Grid grid,int rowIndex,string keys,string desc){
         grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
@@ -1147,7 +1182,8 @@ class Bar:Window,Forms.IWin32Window {
         updates.Children.Add(Label("Version "+AppVersion,Pale,12));
         var status=updateLabel=Label(updateStatus,Mint,13);
         status.MaxWidth=210;status.TextWrapping=TextWrapping.Wrap;
-        var check=new Border{Background=Paint("1D3938"),CornerRadius=new CornerRadius(9),MinHeight=34,Child=status,Cursor=Cursors.Hand};
+        var check=updateButton=new Border{CornerRadius=new CornerRadius(9),MinHeight=34,Child=status,Cursor=Cursors.Hand};
+        RefreshUpdateControls();
         check.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;CheckUpdates();};
         updates.Children.Add(check);settingsBody.Children.Add(updates);
         items.Children.Add(settingsBody);
@@ -1300,6 +1336,7 @@ class Bar:Window,Forms.IWin32Window {
         if(picker!=null)CloseMenu();
         customRing=null;dismissingPicker=false;
         row.Children.Clear();
+        settingsGear=updateDot=null;
         micAnchor=null;micBarFill=null;
         if(Choosing){
             ModePill();
@@ -1323,7 +1360,17 @@ class Bar:Window,Forms.IWin32Window {
                 RecordOptions();
                 Divider();
             }
-            Button("folder","","Open save folder",Open);Button("\uE713","","Settings",Settings);Button("\uE711","","Cancel  ·  Esc",Cancel);
+            Button("folder","","Open save folder",Open);
+            settingsGear=Button("\uE713","","Settings",Settings);
+            var icon=settingsGear.Child;
+            var overlay=new Grid();
+            settingsGear.Child=overlay;
+            overlay.Children.Add(icon);
+            updateDot=new Border{Width=6,Height=6,CornerRadius=new CornerRadius(3),Background=Paint("EF4444"),
+                HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,6,3,0)};
+            overlay.Children.Add(updateDot);
+            RefreshUpdateControls();
+            Button("\uE711","","Cancel  ·  Esc",Cancel);
         }else{
             time=Label("",Brushes.White,15);row.Children.Add(time);
             if(state==AppState.Delay)Button("\uE711","Cancel","Cancel countdown",Cancel);

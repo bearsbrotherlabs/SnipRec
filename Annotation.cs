@@ -401,6 +401,7 @@ static class Updater {
     class Release {
         public string tag_name {get;set;}
         public Asset[] assets {get;set;}
+        public Asset Executable {get{return assets==null?null:assets.FirstOrDefault(a=>a!=null&&a.name=="SnipRec.exe");}}
     }
     class Asset {
         public string name {get;set;}
@@ -422,18 +423,32 @@ static class Updater {
         if(!File.Exists(old))return;
         File.Delete(old);
     }
+    static string DownloadRelease(WebClient client){
+        ServicePointManager.SecurityProtocol|=SecurityProtocolType.Tls12;
+        client.Headers[HttpRequestHeader.UserAgent]="SnipRec";
+        return client.DownloadString("https://api.github.com/repos/"+Repo+"/releases/latest");
+    }
+    static Release NewerRelease(string currentVersion,string json){
+        var release=new JavaScriptSerializer().Deserialize<Release>(json);
+        if(release==null)throw new IOException("GitHub returned an empty release payload.");
+        release.tag_name="v"+ParseReleaseTag(release.tag_name);
+        return IsNewer(currentVersion,release.tag_name)?release:null;
+    }
+    internal static string AvailableVersion(string currentVersion,string json){
+        var release=NewerRelease(currentVersion,json);
+        return release!=null&&release.Executable!=null?release.tag_name:null;
+    }
+    internal static Task<string> CheckLatestVersionAsync(string currentVersion){
+        return Task.Run(()=>{
+            using(var client=new WebClient())return AvailableVersion(currentVersion,DownloadRelease(client));
+        });
+    }
     internal static Task<UpdateResult> CheckAndApplyAsync(string currentVersion,string exePath,IProgress<BackgroundOperation> progress){
         return Task.Run(()=>{
-            ServicePointManager.SecurityProtocol|=SecurityProtocolType.Tls12;
             using(var client=new WebClient()){
-                client.Headers[HttpRequestHeader.UserAgent]="SnipRec";
-                string json=client.DownloadString("https://api.github.com/repos/"+Repo+"/releases/latest");
-                var release=new JavaScriptSerializer().Deserialize<Release>(json);
-                if(release==null)throw new IOException("GitHub returned an empty release payload.");
-                string tag=release.tag_name;
-                ParseReleaseTag(tag);
-                if(!IsNewer(currentVersion,tag))return new UpdateResult{Status="Up to date (v"+currentVersion+")"};
-                var asset=(release.assets??new Asset[0]).FirstOrDefault(a=>a.name=="SnipRec.exe");
+                var release=NewerRelease(currentVersion,DownloadRelease(client));
+                if(release==null)return new UpdateResult{Status="Up to date (v"+currentVersion+")"};
+                var asset=release.Executable;
                 if(asset==null)throw new IOException("Release is missing SnipRec.exe.");
                 progress.Report(BackgroundOperation.ApplyingUpdate);
                 string next=exePath+".new",old=exePath+".old";
