@@ -4,6 +4,9 @@ using System.Windows.Media.Imaging;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Input;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Runtime.InteropServices;
 using R=System.Drawing.Rectangle;
 using Forms=System.Windows.Forms;
 
@@ -18,7 +21,15 @@ class SelectionDrag {
     public bool ThresholdCrossed,ErasedAny;
 }
 
+// One independently repainted part of the selection. Mouse input goes to the window underneath.
+class SelectionLayer : FrameworkElement {
+    readonly Action<DrawingContext> draw;
+    public SelectionLayer(Action<DrawingContext> draw){this.draw=draw;IsHitTestVisible=false;}
+    protected override void OnRender(DrawingContext d){draw(d);}
+}
+
 class Selection : Window {
+    internal bool Excluded;
     public R box;
     public Action changed, cancel, record, dismiss;
     public double scale;
@@ -28,18 +39,57 @@ class Selection : Window {
     public Action inkChanged;
     BitmapSource backdrop;
     readonly List<InkStroke> strokes=new List<InkStroke>();
-    public void SetBackdrop(BitmapSource image){backdrop=image;InvalidateVisual();}
+    public void SetBackdrop(BitmapSource image){backdrop=image;RedrawAll();}
     public bool HasStrokes {get{return strokes.Count!=0;}}
     public IList<InkStroke> GetStrokes(){return strokes.AsReadOnly();}
-    void InkChanged(){InvalidateVisual();if(inkChanged!=null)inkChanged();}
+    void InkChanged(){boxLayer.InvalidateVisual();if(inkChanged!=null)inkChanged();}
     public void UndoStroke(){if(HasStrokes&&!IsDragging){strokes.RemoveAt(strokes.Count-1);InkChanged();}}
     public void ClearStrokes(){if(HasStrokes&&!IsDragging){strokes.Clear();InkChanged();}}
     SelectionMode mode;
     SelectionDrag drag;
     public bool IsDragging {get{return drag!=null;}}
-    public Selection(){
-        WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;AllowsTransparency=true;
-        Background=Brushes.Transparent;ShowInTaskbar=false;Topmost=true;
+    static readonly Brush Shade=Bar.Paint("7606080C"),HitFill=Bar.Paint("01000000");
+    // The base stays untouched while a snap box moves; only the box layer and frame repaint.
+    readonly SelectionLayer baseLayer,boxLayer;
+    void RedrawAll(){baseLayer.InvalidateVisual();boxLayer.InvalidateVisual();}
+    readonly Canvas adornments=new Canvas{IsHitTestVisible=false};
+    readonly System.Windows.Shapes.Rectangle frame=new System.Windows.Shapes.Rectangle{
+        StrokeThickness=2,Stroke=Bar.Mint,RadiusX=12,RadiusY=12};
+    static readonly DoubleCollection Dashes=new DoubleCollection{3,2};
+    readonly Border[] handles=new Border[8];
+    void UpdateFrame(){
+        adornments.Visibility=mode==SelectionMode.Select?Visibility.Hidden:Visibility.Visible;
+        if(mode==SelectionMode.Select)return;
+        Rect b=Local;
+        // Redone on every move, glows halve the frame rate and hundreds of dashes drop frames on large boxes.
+        bool idle=drag==null;
+        frame.Effect=idle?Bar.FrameBloom:null;
+        frame.StrokeDashArray=idle?Dashes:null;
+        foreach(var handle in handles)handle.Effect=idle?Bar.Bloom:null;
+        frame.Visibility=mode==SelectionMode.Adjust?Visibility.Visible:Visibility.Hidden;
+        Canvas.SetLeft(frame,b.Left-1);Canvas.SetTop(frame,b.Top-1);
+        frame.Width=b.Width+2;frame.Height=b.Height+2;
+        int i=0;
+        for(int x=0;x<=2;x++)for(int y=0;y<=2;y++)if(x!=1||y!=1){
+            Canvas.SetLeft(handles[i],b.Left+b.Width*x/2-5);
+            Canvas.SetTop(handles[i++],b.Top+b.Height*y/2-5);
+        }
+    }
+    // Opaque windows skip the slow layered-window path but need a backdrop covering the desktop.
+    public Selection(bool opaque){
+        baseLayer=new SelectionLayer(DrawBase);boxLayer=new SelectionLayer(DrawBox);
+        var layers=new Grid();
+        layers.Children.Add(baseLayer);layers.Children.Add(boxLayer);layers.Children.Add(adornments);
+        Content=layers;
+        adornments.Children.Add(frame);
+        for(int i=0;i<handles.Length;i++){
+            handles[i]=new Border{Width=10,Height=10,CornerRadius=new CornerRadius(5),Background=Bar.Mint};
+            adornments.Children.Add(handles[i]);
+        }
+        UpdateFrame();
+        WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;AllowsTransparency=!opaque;
+        if(!opaque)SourceInitialized+=(s,e)=>Excluded=Bar.ExcludeFromCapture(new WindowInteropHelper(this).Handle);
+        Background=opaque?Brushes.Black:Brushes.Transparent;ShowInTaskbar=false;Topmost=true;
         var v=Forms.SystemInformation.VirtualScreen;
         using(var g=System.Drawing.Graphics.FromHwnd(IntPtr.Zero))scale=g.DpiX/96;
         Left=v.X/scale;Top=v.Y/scale;Width=v.Width/scale;Height=v.Height/scale;
@@ -52,27 +102,30 @@ class Selection : Window {
         if(drag!=null){drag=null;ReleaseMouseCapture();}
         mode=next;
         box=next==SelectionMode.Select?R.Empty:currentBox;
-        InvalidateVisual();
+        UpdateFrame();RedrawAll();
         if(!IsVisible){ShowActivated=next!=SelectionMode.PausedHandles;Show();}
     }
-    protected override void OnRender(DrawingContext d){
-        base.OnRender(d);
-        Rect b=Local;
-        if(mode!=SelectionMode.PausedHandles){
-            if(backdrop!=null)d.DrawImage(backdrop,new Rect(RenderSize));
-            var area=new RectangleGeometry(new Rect(RenderSize));
-            d.DrawGeometry(new SolidColorBrush(Color.FromArgb(118,5,10,19)),null,
-                mode==SelectionMode.Select?(Geometry)area:new CombinedGeometry(GeometryCombineMode.Exclude,area,new RectangleGeometry(b)));
-            if(mode==SelectionMode.Adjust)d.DrawRectangle(new SolidColorBrush(Color.FromArgb(1,0,0,0)),new Pen(Bar.Mint,2),b);
+    void DrawBase(DrawingContext d){
+        if(mode==SelectionMode.PausedHandles)return;
+        var full=new Rect(baseLayer.RenderSize);
+        if(backdrop!=null){
+            // Independent of the box: DrawBox paints the unshaded crop on top.
+            d.DrawImage(backdrop,full);
+            d.DrawRectangle(Shade,null,full);
+            return;
         }
-        if(mode==SelectionMode.Select)return;
-        if(HasStrokes){
-            d.PushClip(new RectangleGeometry(b));
-            foreach(var stroke in strokes)stroke.Draw(d,scale,Left,Top);
-            d.Pop();
-        }
-        for(int x=0;x<=2;x++)for(int y=0;y<=2;y++)if(x!=1||y!=1)
-            d.DrawRoundedRectangle(Brushes.White,new Pen(Bar.Dark,1),new Rect(b.Left+b.Width*x/2-4,b.Top+b.Height*y/2-4,8,8),2,2);
+        var area=new RectangleGeometry(full);
+        if(mode==SelectionMode.Select){d.DrawGeometry(Shade,null,area);return;}
+        var hole=Local;
+        d.DrawGeometry(Shade,null,new CombinedGeometry(GeometryCombineMode.Exclude,area,new RectangleGeometry(hole)));
+        d.DrawRectangle(HitFill,null,hole);
+    }
+    void DrawBox(DrawingContext d){
+        if(mode==SelectionMode.Select||(backdrop==null&&!HasStrokes))return;
+        d.PushClip(new RectangleGeometry(Local));
+        if(backdrop!=null)d.DrawImage(backdrop,new Rect(boxLayer.RenderSize));
+        foreach(var stroke in strokes)stroke.Draw(d,scale,Left,Top);
+        d.Pop();
     }
     DragKind Hit(Point p,out ResizeEdges edges){
         edges=ResizeEdges.None;
@@ -103,12 +156,12 @@ class Selection : Window {
         var pt=new Point((p.X+Left)*scale,(p.Y+Top)*scale);
         if(strokes.RemoveAll(s=>s.HitTest(pt,10.0*scale))>0){
             drag.ErasedAny=true;
-            InvalidateVisual();
+            boxLayer.InvalidateVisual();
         }
     }
     void Append(Point p){
         strokes[strokes.Count-1].Add(new Point((p.X+Left)*scale,(p.Y+Top)*scale),(Keyboard.Modifiers&ModifierKeys.Shift)!=0);
-        InvalidateVisual();
+        boxLayer.InvalidateVisual();
     }
     internal SelectionDrag CreateDrag(Point p){
         ResizeEdges edges;
@@ -126,9 +179,10 @@ class Selection : Window {
         drag=null;
         base.OnLostMouseCapture(e);
         if(finished==null)return;
+        UpdateFrame();
         if(finished.Kind==DragKind.Draw){
             int last=strokes.Count-1;
-            if(strokes[last].TinyShape){strokes.RemoveAt(last);InvalidateVisual();}
+            if(strokes[last].TinyShape){strokes.RemoveAt(last);boxLayer.InvalidateVisual();}
             else InkChanged();
         }
         else if(finished.Kind==DragKind.Erase){
@@ -181,48 +235,61 @@ class Selection : Window {
             if(create&&box!=original&&HasStrokes)strokes.Clear();
         }
         if(mode!=SelectionMode.PausedHandles)mode=box.IsEmpty?SelectionMode.Select:SelectionMode.Adjust;
-        InvalidateVisual();changed();
+        UpdateFrame();
+        // Without a backdrop the shade itself has the hole, so it must follow the box.
+        if(backdrop==null)baseLayer.InvalidateVisual();
+        boxLayer.InvalidateVisual();changed();
     }
 }
 
-class RecordingOutline : Forms.Form {
-    const int BorderWidth=2;
+// Recording overlays use physical screen coordinates. Clip the parent after
+// rendering the child's effect so even the blur stays outside FFmpeg's input.
+abstract class RecordingOverlay : Window,IDisposable {
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h,int index);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h,int index,int value);
+    protected readonly Canvas layer=new Canvas();
+    protected readonly double scale;
+    protected RecordingOverlay(bool clickThrough){
+        using(var g=System.Drawing.Graphics.FromHwnd(IntPtr.Zero))scale=g.DpiX/96;
+        WindowStyle=WindowStyle.None;AllowsTransparency=true;ResizeMode=ResizeMode.NoResize;
+        ShowActivated=false;Topmost=true;ShowInTaskbar=false;Background=Brushes.Transparent;
+        Content=layer;
+        SourceInitialized+=(s,e)=>{
+            const int exStyle=-20,noActivate=0x08000000,toolWindow=0x80,transparent=0x20;
+            var h=new WindowInteropHelper(this).Handle;
+            SetWindowLong(h,exStyle,GetWindowLong(h,exStyle)|noActivate|toolWindow|(clickThrough?transparent:0));
+        };
+    }
+    protected void Place(Border face,R bounds,R box,int margin){
+        int pad=(int)Math.Ceiling(margin*scale);
+        var outer=bounds;outer.Inflate(pad,pad);
+        Left=outer.Left/scale;Top=outer.Top/scale;
+        Width=outer.Width/scale;Height=outer.Height/scale;
+        Canvas.SetLeft(face,pad/scale);Canvas.SetTop(face,pad/scale);
+        face.Width=bounds.Width/scale;face.Height=bounds.Height/scale;
+        var hole=new Rect((box.Left-outer.Left)/scale,(box.Top-outer.Top)/scale,box.Width/scale,box.Height/scale);
+        layer.Clip=new CombinedGeometry(GeometryCombineMode.Exclude,
+            new RectangleGeometry(new Rect(0,0,Width,Height)),new RectangleGeometry(hole));
+    }
+    public virtual void Dispose(){Close();}
+}
 
-    public RecordingOutline(R box){
-        AutoScaleMode=Forms.AutoScaleMode.None;
-        FormBorderStyle=Forms.FormBorderStyle.None;
-        ShowInTaskbar=false;
-        TopMost=true;
-        StartPosition=Forms.FormStartPosition.Manual;
-        BackColor=System.Drawing.Color.FromArgb(104,230,195);
+class RecordingOutline : RecordingOverlay {
+    readonly Border ring=new Border{BorderBrush=Bar.Coral,Effect=Bar.OutlineBloom};
+    public RecordingOutline(R box):base(true){
+        layer.Children.Add(ring);
+        ring.BorderThickness=new Thickness(2/scale);
         SetBox(box);
     }
-
     public void SetBox(R box){
-        // Put every visible pixel outside FFmpeg's capture rectangle.
-        var outer=box;
-        outer.Inflate(BorderWidth,BorderWidth);
-        if(Region!=null&&Size==outer.Size){Location=outer.Location;return;}
-        Bounds=outer;
-        var ring=new System.Drawing.Region(new R(0,0,outer.Width,outer.Height));
-        ring.Exclude(new R(BorderWidth,BorderWidth,box.Width,box.Height));
-        Region=ring;
-    }
-
-    protected override bool ShowWithoutActivation {get{return true;}}
-
-    protected override Forms.CreateParams CreateParams {
-        get {
-            const int transparent=0x20,toolWindow=0x80,noActivate=0x08000000;
-            var parameters=base.CreateParams;
-            parameters.ExStyle|=transparent|toolWindow|noActivate;
-            return parameters;
-        }
+        var bounds=box;bounds.Inflate(2,2);
+        Place(ring,bounds,box,8);
     }
 }
 
 enum GripState { Idle, PendingThreshold, Dragging }
-class RecordingGrip : Forms.Form {
+class RecordingGrip : RecordingOverlay {
+    readonly Border pill=new Border{Background=Bar.Mint,Effect=Bar.Bloom,CornerRadius=new CornerRadius(8),Cursor=Cursors.SizeAll};
     const int GripWidth=34,GripHeight=16,Gap=2;
     readonly Forms.Timer dragTimer=new Forms.Timer{Interval=15};
     readonly Func<bool> beginDrag;
@@ -236,35 +303,16 @@ class RecordingGrip : Forms.Form {
         else dragTimer.Start();
     }
 
-    public RecordingGrip(Func<bool> beginDrag,Action<R> move,Action<R> drop){
+    public RecordingGrip(Func<bool> beginDrag,Action<R> move,Action<R> drop):base(false){
         this.beginDrag=beginDrag;this.move=move;this.drop=drop;
-        AutoScaleMode=Forms.AutoScaleMode.None;
-        FormBorderStyle=Forms.FormBorderStyle.None;
-        ShowInTaskbar=false;
-        TopMost=true;
-        StartPosition=Forms.FormStartPosition.Manual;
-        Size=new System.Drawing.Size(GripWidth,GripHeight);
-        BackColor=System.Drawing.Color.FromArgb(104,230,195);
-        Cursor=Forms.Cursors.SizeAll;
-
-        using(var pill=new System.Drawing.Drawing2D.GraphicsPath()){
-            pill.AddArc(0,0,GripHeight,GripHeight,90,180);
-            pill.AddArc(GripWidth-GripHeight,0,GripHeight,GripHeight,270,180);
-            pill.CloseFigure();
-            Region=new System.Drawing.Region(pill);
-        }
+        var dots=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,
+            VerticalAlignment=VerticalAlignment.Center};
+        for(int i=0;i<3;i++)dots.Children.Add(new Border{Width=4,Height=4,Background=Bar.Dark,
+            CornerRadius=new CornerRadius(2),Margin=new Thickness(1,0,1,0)});
+        pill.Child=dots;layer.Children.Add(pill);
+        Bar.PassThroughShadow(this,pill);
+        pill.MouseLeftButtonDown+=(s,e)=>BeginPress();
         dragTimer.Tick+=(s,e)=>TrackDrag();
-    }
-
-    protected override bool ShowWithoutActivation {get{return true;}}
-
-    protected override Forms.CreateParams CreateParams {
-        get {
-            const int toolWindow=0x80,noActivate=0x08000000;
-            var parameters=base.CreateParams;
-            parameters.ExStyle|=toolWindow|noActivate;
-            return parameters;
-        }
     }
 
     public void MoveTo(R box){
@@ -280,22 +328,15 @@ class RecordingGrip : Forms.Form {
         };
         foreach(var bounds in positions){
             if(!screen.Contains(bounds))continue;
-            Location=bounds.Location;
-            if(!Visible)Show();
+            Place(pill,bounds,box,14);
+            if(!IsVisible)Show();
             return;
         }
         Hide();
     }
 
-    protected override void OnPaint(Forms.PaintEventArgs e){
-        base.OnPaint(e);
-        e.Graphics.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        for(int x=9;x<=21;x+=6)e.Graphics.FillEllipse(System.Drawing.Brushes.DarkSlateGray,x,6,4,4);
-    }
-
-    protected override void OnMouseDown(Forms.MouseEventArgs e){
-        base.OnMouseDown(e);
-        if(e.Button!=Forms.MouseButtons.Left||state!=GripState.Idle)return;
+    void BeginPress(){
+        if(state!=GripState.Idle)return;
         anchor=Forms.Cursor.Position;
         dragBox=currentBox;
         SetGripState(GripState.PendingThreshold);
@@ -310,7 +351,7 @@ class RecordingGrip : Forms.Form {
     }
 
     void TrackDrag(){
-        if((MouseButtons&Forms.MouseButtons.Left)==0){FinishDrag();return;}
+        if((Forms.Control.MouseButtons&Forms.MouseButtons.Left)==0){FinishDrag();return;}
         var point=Forms.Cursor.Position;
         TrackPoint(point);
     }
@@ -332,8 +373,8 @@ class RecordingGrip : Forms.Form {
         drop(Target(Forms.Cursor.Position));
     }
 
-    protected override void Dispose(bool disposing){
-        if(disposing)dragTimer.Dispose();
-        base.Dispose(disposing);
+    public override void Dispose(){
+        dragTimer.Dispose();
+        base.Dispose();
     }
 }

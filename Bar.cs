@@ -6,6 +6,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
@@ -46,7 +47,8 @@ class DelayMenu:Window {
         Owner=owner;
         // Keep the entire dismissal click away from the selection and toolbar.
         PreviewMouseDown+=(s,e)=>{
-            if(!new Rect(RenderSize).Contains(e.GetPosition(this)))state=MenuState.Dismissing;
+            var face=(Border)Content;
+            if(!new Rect(face.RenderSize).Contains(e.GetPosition(face)))state=MenuState.Dismissing;
             if(state==MenuState.Dismissing)e.Handled=true;
         };
         PreviewMouseUp+=(s,e)=>{
@@ -55,21 +57,12 @@ class DelayMenu:Window {
         Deactivated+=(s,e)=>dismiss();
         KeyDown+=(s,e)=>{if(e.Key==Key.Escape)dismiss();};
     }
-    public void Open(double bottom,double alignRightOffset){
-        var content=(UIElement)Content;
-        content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
-        double h=content.DesiredSize.Height;
-        Left=Owner.Left+Owner.ActualWidth-alignRightOffset;
-        Top=Owner.Top+Owner.ActualHeight+h+6<bottom?Owner.Top+Owner.ActualHeight+6:Owner.Top-h-6;
-        Show();UpdateLayout();
-        Mouse.Capture(this,System.Windows.Input.CaptureMode.SubTree);
-    }
-    public void OpenAt(double anchorLeft,double bottom,double screenLeft,double screenRight){
-        var content=(UIElement)Content;
-        content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
-        double w=content.DesiredSize.Width,h=content.DesiredSize.Height;
-        Left=Math.Max(screenLeft,Math.Min(anchorLeft,screenRight-w));
-        Top=Owner.Top+Owner.ActualHeight+h+6<bottom?Owner.Top+Owner.ActualHeight+6:Owner.Top-h-6;
+    // Anchors and gaps refer to visible faces, not the padded HWNDs.
+    public void OpenAt(double anchorLeft,double scale){
+        var area=Forms.Screen.FromHandle(new WindowInteropHelper(Owner).Handle).WorkingArea;
+        var size=Bar.FaceSize(this);
+        Left=Math.Max(area.Left/scale,Math.Min(anchorLeft,area.Right/scale-size.Width))-Bar.Halo;
+        Top=Bar.PopoverTop(Owner,size.Height,area,scale);
         Show();UpdateLayout();
         Mouse.Capture(this,System.Windows.Input.CaptureMode.SubTree);
     }
@@ -128,8 +121,8 @@ sealed class ColorPickerPopover:Window {
     }
     static Border Thumb(int size){
         return new Border{Width=size,Height=size,CornerRadius=new CornerRadius(size/2),
-            IsHitTestVisible=false,BorderBrush=Brushes.White,BorderThickness=new Thickness(2),
-            Child=new Border{CornerRadius=new CornerRadius(size/2-2),BorderBrush=Bar.Paint("111318"),BorderThickness=new Thickness(1)}};
+            IsHitTestVisible=false,BorderBrush=Bar.Mint,BorderThickness=new Thickness(2),
+            Child=new Border{CornerRadius=new CornerRadius(size/2-2),BorderBrush=Bar.Dark,BorderThickness=new Thickness(1)}};
     }
     static Canvas Track(Border fill,Border thumb,Action<double,double> move){
         var track=new Canvas{Width=Span,Height=fill.Height,Background=Brushes.Transparent,Cursor=Cursors.Cross};
@@ -154,8 +147,10 @@ sealed class ColorPickerPopover:Window {
         Topmost=true;ShowInTaskbar=false;ResizeMode=ResizeMode.NoResize;SizeToContent=SizeToContent.WidthAndHeight;
         FontFamily=new FontFamily("Segoe UI");FontSize=14;UseLayoutRounding=true;
         var stack=new StackPanel();
-        Content=new Border{CornerRadius=new CornerRadius(14),Background=Bar.Paint("181B21"),
-            BorderThickness=new Thickness(1),BorderBrush=Bar.Paint("393E49"),Padding=new Thickness(15),Child=stack};
+        Content=new Border{Margin=new Thickness(Bar.Halo),Effect=Bar.SurfaceBloom,CornerRadius=new CornerRadius(14),Background=Bar.Surface,
+            BorderThickness=new Thickness(1),BorderBrush=Bar.Edge,Padding=new Thickness(15),Child=stack};
+        Bar.StyleToolTips(this);
+        Bar.PassThroughShadow(this,(Border)Content);
         var tint=Horizontal();
         tint.GradientStops.Add(new GradientStop(Colors.White,0));tint.GradientStops.Add(pure);
         var map=new Border{Height=MapHeight,CornerRadius=new CornerRadius(8),Background=tint,
@@ -167,7 +162,7 @@ sealed class ColorPickerPopover:Window {
         var slider=Track(new Border{Height=16,CornerRadius=new CornerRadius(8),Background=spectrum},
             hueThumb,(x,y)=>{hue=x;Refresh(true,true);});
         slider.Margin=new Thickness(0,16,0,16);stack.Children.Add(slider);
-        foreach(string code in new[]{"68E6C3","FABC36","FB923C","A855F7","EC4899","22D3EE","84CC16","FFFFFF"}){
+        foreach(string code in new[]{"E0F2FE","FABC36","FB923C","A855F7","EC4899","22D3EE","84CC16","FFFFFF"}){
             Color color;
             TryHex(code,out color);
             var dot=new Border{Width=21,Height=21,CornerRadius=new CornerRadius(11),Background=new SolidColorBrush(color),
@@ -179,20 +174,20 @@ sealed class ColorPickerPopover:Window {
         var row=new StackPanel{Orientation=Orientation.Horizontal,Height=34,Margin=new Thickness(0,15,0,0)};
         preview.Width=38;preview.CornerRadius=new CornerRadius(8);
         row.Children.Add(preview);
-        var field=new Border{Width=108,Margin=new Thickness(8,0,8,0),Background=Bar.Paint("232730"),
-            BorderBrush=Bar.Paint("393E49"),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(8),Child=hex};
-        hex.Background=Brushes.Transparent;hex.BorderThickness=new Thickness(0);hex.Foreground=Brushes.White;
+        var field=new Border{Width=108,Margin=new Thickness(8,0,8,0),Background=Bar.Inset,
+            BorderBrush=Bar.Edge,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(8),Child=hex};
+        hex.Background=Brushes.Transparent;hex.BorderThickness=new Thickness(0);hex.Foreground=Bar.Primary;
         hex.VerticalContentAlignment=VerticalAlignment.Center;hex.TextAlignment=TextAlignment.Center;
-        hex.CaretBrush=Bar.Mint;hex.SelectionBrush=Bar.Mint;
-        hex.GotKeyboardFocus+=(s,e)=>{field.BorderBrush=Bar.Mint;hex.SelectAll();};
-        hex.LostKeyboardFocus+=(s,e)=>{field.BorderBrush=Bar.Paint("393E49");Refresh(true,false);};
+        hex.CaretBrush=Bar.Mint;hex.SelectionBrush=Bar.Sky;
+        hex.GotKeyboardFocus+=(s,e)=>{field.BorderBrush=Bar.Sky;hex.SelectAll();};
+        hex.LostKeyboardFocus+=(s,e)=>{field.BorderBrush=Bar.Edge;Refresh(true,false);};
         hex.TextChanged+=(s,e)=>{
             Color c;
             if(!writing&&TryHex(hex.Text,out c))SetRgb(c,false,true);
         };
         row.Children.Add(field);
-        var done=new Border{Width=62,Background=Bar.Mint,CornerRadius=new CornerRadius(8),Cursor=Cursors.Hand,
-            Child=new TextBlock{Text="Done",Foreground=Bar.Paint("111318"),FontWeight=FontWeights.SemiBold,
+        var done=new Border{Width=62,Background=Bar.Mint,Effect=Bar.Bloom,CornerRadius=new CornerRadius(8),Cursor=Cursors.Hand,
+            Child=new TextBlock{Text="Done",Foreground=Bar.Dark,FontWeight=FontWeights.SemiBold,
                 HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center}};
         done.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;Close();};
         row.Children.Add(done);stack.Children.Add(row);
@@ -222,15 +217,11 @@ sealed class ColorPickerPopover:Window {
     }
     public void Open(Window owner,FrameworkElement anchor,double scale){
         Owner=owner;
-        var card=(UIElement)Content;
-        card.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+        var size=Bar.FaceSize(this);
         Point center=anchor.PointToScreen(new Point(anchor.ActualWidth/2,anchor.ActualHeight/2));
         var area=Forms.Screen.FromPoint(new System.Drawing.Point((int)center.X,(int)center.Y)).WorkingArea;
-        double w=card.DesiredSize.Width,h=card.DesiredSize.Height;
-        Left=Math.Max(area.Left/scale,Math.Min(center.X/scale-w/2,area.Right/scale-w));
-        double y=owner.Top+owner.ActualHeight+6;
-        if(y+h>area.Bottom/scale)y=owner.Top-h-6;
-        Top=Math.Max(area.Top/scale,Math.Min(y,area.Bottom/scale-h));
+        Left=Math.Max(area.Left/scale,Math.Min(center.X/scale-size.Width/2,area.Right/scale-size.Width))-Bar.Halo;
+        Top=Bar.PopoverTop(owner,size.Height,area,scale);
         Show();Activate();
     }
 }
@@ -239,7 +230,7 @@ class Bar:Window,Forms.IWin32Window {
     ColorPickerPopover picker;
     Border customRing;
     bool dismissingPicker;
-    public const string AppVersion="0.98";
+    public const string AppVersion="0.99";
     IntPtr Forms.IWin32Window.Handle {get{return hwnd;}}
     CaptureMode mode;
     FrozenScreen frozen;
@@ -294,14 +285,32 @@ class Bar:Window,Forms.IWin32Window {
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             saveLocationKind==SaveLocationKind.Downloads?"Downloads":"Snaps");
     }
-    public static Brush Paint(string hex){return (Brush)new BrushConverter().ConvertFromString("#"+hex);}
-    public static Brush Dark=Paint("171A22"),Mint=Paint("68E6C3"),Coral=Paint("FF656F"),Pale=Paint("CED4E2");
-    StackPanel row=new StackPanel{Orientation=Orientation.Horizontal};
+    public static Brush Paint(string hex){var brush=(Brush)new BrushConverter().ConvertFromString("#"+hex);brush.Freeze();return brush;}
+    public static readonly Brush Surface=Paint("06080C"),Inset=Paint("0D1118"),Edge=Paint("2A3548");
+    public static readonly Brush Primary=Paint("F1F5F9"),Pale=Paint("E2E8F0"),Muted=Paint("94A3B8");
+    public static readonly Brush Mint=Paint("E0F2FE"),Dark=Paint("05070B"),Sky=Paint("38BDF8"),Frost=Paint("93C5FD");
+    public static readonly Brush Coral=Paint("FF4554"),AlertDot=Paint("EF4444");
+    public const double Halo=20;
+    static readonly Brush Hover=Paint("151C28"),HoverEdge=Paint("3B4A63"),RecordFill=Paint("29FF4554"),RecordInk=Paint("FFE4E6");
+    public static readonly DropShadowEffect SurfaceBloom=CreateBloom(Frost,Halo,0.28),
+        Bloom=CreateBloom(Frost,14,0.55),ToolBloom=CreateBloom(Frost,10,0.35),
+        FrameBloom=CreateBloom(Frost,16,0.35),RecordBloom=CreateBloom(Coral,14,0.55),
+        OutlineBloom=CreateBloom(Coral,8,0.35),AlertBloom=CreateBloom(AlertDot,8,0.85);
+    static DropShadowEffect CreateBloom(Brush brush,double radius,double opacity){
+        var glow=new DropShadowEffect{Color=((SolidColorBrush)brush).Color,ShadowDepth=0,BlurRadius=radius,Opacity=opacity};
+        glow.Freeze();
+        return glow;
+    }
+    StackPanel row=new StackPanel{Orientation=Orientation.Horizontal,MinHeight=32};
     Selection sel;
     RecordingOutline outline;
     RecordingGrip grip;
     MoveSession move;
     R captureBox;
+    // Where the toolbar was last placed, so rebuilding it in the same situation keeps its left edge.
+    AppState placedState=AppState.Idle;
+    R placedBox,placedScreen;
+    double placedX;
     double dpiScale;
     Forms.NotifyIcon tray;
     DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(100)};
@@ -327,9 +336,12 @@ class Bar:Window,Forms.IWin32Window {
     readonly List<MicProbe> menuProbes=new List<MicProbe>();
     readonly List<Action> meterUpdates=new List<Action>();
     IntPtr hwnd;
-    bool excluded;
+    bool excluded,switchingMode;
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h,int id,uint mods,uint key);
     [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h,uint mode);
+    internal static bool ExcludeFromCapture(IntPtr h){
+        return SetWindowDisplayAffinity(h,0x11); // WDA_EXCLUDEFROMCAPTURE
+    }
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h,int id);
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint flags);
@@ -367,10 +379,61 @@ class Bar:Window,Forms.IWin32Window {
             app.Run();
         }
     }
+    // Layered windows receive native clicks even on faint shadow pixels.
+    internal static void PassThroughShadow(Window window,FrameworkElement face){
+        window.SourceInitialized+=(s,e)=>{
+            var source=HwndSource.FromHwnd(new WindowInteropHelper(window).Handle);
+            source.AddHook(delegate(IntPtr hwnd,int msg,IntPtr w,IntPtr l,ref bool handled){
+                if(msg==0x84&&face.IsLoaded){ // WM_NCHITTEST
+                    int packed=unchecked((int)l.ToInt64());
+                    var point=face.PointFromScreen(new Point((short)packed,(short)(packed>>16)));
+                    if(!new Rect(face.RenderSize).Contains(point)){handled=true;return new IntPtr(-1);}
+                }
+                return IntPtr.Zero;
+            });
+        };
+    }
+    internal static Size FaceSize(Window window){
+        var face=(Border)window.Content;
+        // Rebuilt children don't mark the face dirty until layout runs, and Measure would return its cached size.
+        face.InvalidateMeasure();
+        face.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+        return new Size(face.DesiredSize.Width-2*Halo,face.DesiredSize.Height-2*Halo);
+    }
+    internal static double PopoverTop(Window owner,double height,System.Drawing.Rectangle area,double scale){
+        double y=owner.Top+owner.ActualHeight-Halo+6;
+        if(y+height>area.Bottom/scale)y=owner.Top+Halo-height-6;
+        return Math.Max(area.Top/scale,Math.Min(y,area.Bottom/scale-height))-Halo;
+    }
+    internal static void StyleToolTips(Window window){
+        // WPF reads hover timing from the owner before creating the popup.
+        var owners=new Style(typeof(Border));
+        owners.Setters.Add(new Setter(ToolTipService.InitialShowDelayProperty,250));
+        owners.Setters.Add(new Setter(ToolTipService.BetweenShowDelayProperty,100));
+        window.Resources[typeof(Border)]=owners;
+
+        var app=Application.Current;
+        var resources=app==null?window.Resources:app.Resources;
+        if(resources.Contains(typeof(ToolTip)))return;
+        var face=new FrameworkElementFactory(typeof(Border));
+        face.SetValue(Border.BackgroundProperty,Surface);
+        face.SetValue(Border.BorderBrushProperty,Edge);
+        face.SetValue(Border.BorderThicknessProperty,new Thickness(1));
+        face.SetValue(Border.CornerRadiusProperty,new CornerRadius(8));
+        face.SetValue(Border.PaddingProperty,new Thickness(8,5,8,5));
+        face.AppendChild(new FrameworkElementFactory(typeof(ContentPresenter)));
+        var tip=new Style(typeof(ToolTip));
+        tip.Setters.Add(new Setter(Control.ForegroundProperty,Pale));
+        tip.Setters.Add(new Setter(Control.FontSizeProperty,12.0));
+        tip.Setters.Add(new Setter(Control.TemplateProperty,new ControlTemplate(typeof(ToolTip)){VisualTree=face}));
+        resources[typeof(ToolTip)]=tip;
+    }
     static void StyleWindow(Window w,StackPanel content){
+        StyleToolTips(w);
         w.WindowStyle=WindowStyle.None;w.AllowsTransparency=true;w.Background=Brushes.Transparent;
         w.ShowInTaskbar=false;w.Topmost=true;w.ResizeMode=ResizeMode.NoResize;w.SizeToContent=SizeToContent.WidthAndHeight;
-        w.Content=new Border{Child=content,Background=Dark,CornerRadius=new CornerRadius(15),BorderBrush=Paint("424652"),BorderThickness=new Thickness(1),Padding=new Thickness(7)};
+        w.Content=new Border{Margin=new Thickness(Halo),Effect=SurfaceBloom,Child=content,Background=Surface,CornerRadius=new CornerRadius(16),BorderBrush=Edge,BorderThickness=new Thickness(1),Padding=w is Bar?new Thickness(12,8,12,8):new Thickness(8)};
+        PassThroughShadow(w,(Border)w.Content);
         w.FontFamily=new FontFamily("Segoe UI");w.FontSize=14;
     }
     const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -413,7 +476,7 @@ class Bar:Window,Forms.IWin32Window {
             if((values.Length<5 || (values.Length>7 && values.Length!=10 && values.Length!=11)) || !bool.TryParse(values[0],out m) || !bool.TryParse(values[1],out s)
                 || !bool.TryParse(values[2],out c) || !int.TryParse(values[3],out rate)
                 || (rate!=30 && rate!=60) || !int.TryParse(values[4],out seconds)
-                || Array.IndexOf(new[]{0,1,3,5,10},seconds)<0
+                || seconds<0 || seconds>300
                 || (values.Length>=6 && !bool.TryParse(values[5],out t))
                 || (values.Length==11 && !bool.TryParse(values[10],out sc))
                 || (values.Length>=10 && (!Enum.TryParse(values[7],out location)||!Enum.IsDefined(typeof(SaveLocationKind),location)
@@ -459,7 +522,7 @@ class Bar:Window,Forms.IWin32Window {
         StyleWindow(this,row);
         hwnd=new WindowInteropHelper(this).EnsureHandle();
         HwndSource.FromHwnd(hwnd).AddHook(Hook);
-        excluded=SetWindowDisplayAffinity(hwnd,0x11);
+        excluded=ExcludeFromCapture(hwnd);
         tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath),Text="SnapJaw",Visible=showTray};
         tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)Shortcut();};
         tray.BalloonTipClicked+=(s,e)=>Open();
@@ -545,37 +608,58 @@ class Bar:Window,Forms.IWin32Window {
         sel.Activate();Build();
     }
     void ShowSelection(SelectionMode mode){
-        if(sel==null){
-            sel=new Selection{changed=UpdateBox,cancel=Cancel,record=ConfirmSelection,inkChanged=OnSnapInkChanged,PenColor=penColor};
-            sel.dismiss=()=>Dispatcher.BeginInvoke(new Action(DismissSnap));
-            sel.PreviewKeyDown+=CaptureKeys;
-            sel.PreviewMouseLeftButtonDown+=(s,e)=>HideCopyToast();
-            sel.Activated+=(s,e)=>RaiseBar();
-            if(frozen!=null)sel.SetBackdrop(frozen.GetBitmapSource(snapCursor));
+        // WPF fixes transparency at creation. Keep the old window until its replacement is shown.
+        var outgoing=sel;
+        bool transparent=frozen==null;
+        if(sel==null||sel.AllowsTransparency!=transparent){
+            var incoming=new Selection(!transparent){changed=UpdateBox,cancel=Cancel,record=ConfirmSelection,inkChanged=OnSnapInkChanged,PenColor=penColor};
+            incoming.dismiss=()=>Dispatcher.BeginInvoke(new Action(DismissSnap));
+            incoming.PreviewKeyDown+=CaptureKeys;
+            incoming.PreviewMouseLeftButtonDown+=(s,e)=>HideCopyToast();
+            incoming.Activated+=(s,e)=>RaiseBar();
+            try{
+                if(frozen!=null)incoming.SetBackdrop(frozen.GetBitmapSource(snapCursor));
+                incoming.Tool=tool;
+                incoming.SetMode(mode,captureBox);
+            }catch{incoming.Close();throw;}
+            sel=incoming;
+            RaiseBar();
+            if(outgoing!=null)outgoing.Close();
+        }else{
+            sel.Tool=tool;
+            sel.SetMode(mode,captureBox);
         }
-        SetTool(tool);
         dpiScale=sel.scale;
-        sel.SetMode(mode,captureBox);
     }
     void ReleaseFrozen(){
         if(frozen!=null){frozen.Dispose();frozen=null;}
     }
     internal void SwitchMode(CaptureMode next){
-        if(!Choosing||mode==next||sel.IsDragging)return;
-        CloseMenu();
-        if(next==CaptureMode.Record){
-            HideCopyToast();
+        if(switchingMode||!Choosing||mode==next||sel==null||sel.IsDragging)return;
+        switchingMode=true;
+        try{
+            bool keepVisible=excluded&&sel.Excluded&&menu==null&&picker==null
+                &&(copyToast==null||!copyToast.IsVisible);
+            CloseMenu();HideCopyToast();
+            if(next==CaptureMode.Record)ReleaseFrozen();
+            else{
+                if(!keepVisible){Hide();sel.Hide();DwmFlush();}
+                frozen=capture();
+            }
             mode=next;
-            sel.SetBackdrop(null);ReleaseFrozen();
-            sel.SnapDrawMode=false;sel.ClearStrokes();
-        }else{
-            Hide();sel.Hide();
-            try{DwmFlush();frozen=capture();}catch(Exception e){Fail(e);return;}
-            mode=next;
-            sel.SetBackdrop(frozen.GetBitmapSource(snapCursor));
-            sel.Show();sel.Activate();
-        }
-        UpdateBox();
+            ShowSelection(captureBox.IsEmpty?SelectionMode.Select:SelectionMode.Adjust);
+            sel.SnapDrawMode=next==CaptureMode.Snap&&!captureBox.IsEmpty;
+            sel.Activate();
+            Build();
+            if(sel.SnapDrawMode){
+                var incoming=sel;
+                var box=captureBox;
+                Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(()=>{
+                    if(sel==incoming&&captureBox==box)CopySnapToClipboard();
+                }));
+            }
+        }catch(Exception e){Fail(e);}
+        finally{switchingMode=false;}
     }
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h,int index);
     [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h,int index,int value);
@@ -591,7 +675,7 @@ class Bar:Window,Forms.IWin32Window {
         double k=dpiScale,gap=8;
         var work=new Rect(area.Left/k,area.Top/k,area.Width/k,area.Height/k);
         var box=captureBox.IsEmpty?Rect.Empty:new Rect(captureBox.X/k,captureBox.Y/k,captureBox.Width/k,captureBox.Height/k);
-        var bar=new Rect(Left,Top,ActualWidth,ActualHeight);
+        var bar=new Rect(Left+Halo,Top+Halo,ActualWidth-2*Halo,ActualHeight-2*Halo);
         double cx=bar.Left+(bar.Width-w)/2,cy=bar.Top+(bar.Height-hgt)/2;
         bool barBelow=box.IsEmpty||bar.Top>=box.Top+box.Height/2;
         var tries=new List<Point>();
@@ -619,14 +703,12 @@ class Bar:Window,Forms.IWin32Window {
         if(hwnd==IntPtr.Zero||!IsVisible)return;
         if(copyToast==null){
             var panel=new StackPanel{Orientation=Orientation.Horizontal};
-            var check=Label("\uE73E",Mint,14);
-            check.FontFamily=new FontFamily("Segoe MDL2 Assets");
-            check.Margin=new Thickness(6,0,0,0);
-            panel.Children.Add(check);
-            panel.Children.Add(Label("Copied to clipboard",Brushes.White,13));
+            panel.Children.Add(new Border{Width=8,Height=8,Background=Mint,Effect=Bloom,
+                CornerRadius=new CornerRadius(4),Margin=new Thickness(6,0,0,0)});
+            panel.Children.Add(Label("Copied to clipboard",Primary,13));
             copyToast=new Window{ShowActivated=false,IsHitTestVisible=false,Focusable=false};
             StyleWindow(copyToast,panel);
-            ((Border)copyToast.Content).CornerRadius=new CornerRadius(12);
+            ((Border)copyToast.Content).CornerRadius=new CornerRadius(20);
             copyToast.SourceInitialized+=(s,e)=>{
                 const int exStyle=-20,transparent=0x20,toolWindow=0x80,noActivate=0x08000000;
                 var h=new WindowInteropHelper(copyToast).Handle;
@@ -634,11 +716,9 @@ class Bar:Window,Forms.IWin32Window {
             };
             copyTimer.Tick+=(s,e)=>HideCopyToast();
         }
-        var content=(UIElement)copyToast.Content;
-        content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
-        double w=content.DesiredSize.Width,hgt=content.DesiredSize.Height;
-        var pos=ToastPosition(w,hgt);
-        copyToast.Left=pos.X;copyToast.Top=pos.Y;
+        var size=FaceSize(copyToast);
+        var pos=ToastPosition(size.Width,size.Height);
+        copyToast.Left=pos.X-Halo;copyToast.Top=pos.Y-Halo;
         if(!copyToast.IsVisible)copyToast.Show();
         copyTimer.Stop();copyTimer.Start();
     }
@@ -725,27 +805,45 @@ class Bar:Window,Forms.IWin32Window {
     TextBlock Label(string t,Brush c,double size=14){
         return new TextBlock{Text=t,Foreground=c,FontSize=size,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(8,0,8,0),FontWeight=FontWeights.SemiBold};
     }
-    Border Button(string icon,string title,string tip,Action click,Brush bg=null,Brush fg=null,StackPanel parent=null){
+    Border Button(string icon,string title,string tip,Action click,Brush bg=null,Brush fg=null,Panel parent=null){
         var line=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
         var ink=fg??Pale;
+        bool toolbar=parent==null,record=bg==RecordFill,active=toolbar&&fg==Mint;
         if(icon=="pointer"||icon=="folder"){
             var shape=new System.Windows.Shapes.Path{Width=17,Height=17,Stretch=Stretch.Uniform,Margin=new Thickness(7,0,7,0),Stroke=ink,StrokeThickness=1.5,StrokeLineJoin=PenLineJoin.Round,StrokeEndLineCap=PenLineCap.Round};
             shape.Data=Geometry.Parse(icon=="folder"?"M2,5 L8,5 10,7 20,7 20,18 2,18 Z M2,9 L20,9":"M3,2 L18,11 11,12 7,18 Z");
             line.Children.Add(shape);
         }else if(icon!=""){
-            var glyph=Label(icon,ink,16);glyph.FontFamily=new FontFamily("Segoe MDL2 Assets");line.Children.Add(glyph);
+            var glyph=Label(icon,record?Coral:ink,16);glyph.FontFamily=new FontFamily("Segoe MDL2 Assets");
+            if(record)glyph.Effect=RecordBloom;
+            line.Children.Add(glyph);
         }
         if(title!=""){var titleBlock=Label(title,ink);if(icon!="")titleBlock.Margin=new Thickness(0,0,8,0);line.Children.Add(titleBlock);}
-        var normal=bg??Brushes.Transparent;
-        var b=new Border{CornerRadius=new CornerRadius(9),Background=normal,Child=line,Height=38,MinWidth=38,Padding=new Thickness(3,0,3,0),Margin=new Thickness(2,0,2,0),Cursor=Cursors.Hand,ToolTip=tip};
-        b.MouseEnter+=(s,e)=>b.Background=bg==Coral?Paint("FF8790"):bg==Mint?Paint("91F4DA"):Paint("373E4D");
-        b.MouseLeave+=(s,e)=>b.Background=normal;
+        var normal=bg??(toolbar?Inset:Brushes.Transparent);
+        var edge=record?Coral:active?Mint:Edge;
+        var b=new Border{CornerRadius=new CornerRadius(toolbar?12:9),Background=normal,Child=line,
+            Height=toolbar?32:38,MinWidth=toolbar?32:38,Padding=new Thickness(3,0,3,0),
+            Margin=new Thickness(toolbar?4:2,0,toolbar?4:2,0),Cursor=Cursors.Hand,ToolTip=tip};
+        if(toolbar){
+            b.BorderThickness=new Thickness(1);b.BorderBrush=edge;
+            b.Padding=new Thickness(2,0,2,0);
+        }else if(record){b.BorderThickness=new Thickness(1);b.BorderBrush=edge;}
+        b.Effect=record?RecordBloom:active?ToolBloom:bg==Mint?Bloom:null;
+        b.MouseEnter+=(s,e)=>{
+            if(b.Background==Mint||record||b.Background==Coral)return;
+            b.Background=Hover;
+            if(toolbar&&!active)b.BorderBrush=HoverEdge;
+        };
+        b.MouseLeave+=(s,e)=>{
+            if(b.Background==Hover)b.Background=normal;
+            if(toolbar)b.BorderBrush=edge;
+        };
         b.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;click();};
         (parent??row).Children.Add(b);return b;
     }
-    void Divider(){row.Children.Add(new Border{Background=Paint("393E49"),Width=1,Height=22,Margin=new Thickness(5,0,5,0)});}
+    void Divider(){row.Children.Add(new Border{Background=Edge,Width=1,Height=22,Margin=new Thickness(5,0,5,0)});}
     void Toggle(string icon,string name,bool on,Action change){
-        Button(icon,"",name+(on?" on":" off"),()=>{change();SaveSettings();Build();},on?Paint("1D3938"):null,on?Mint:Pale);
+        Button(icon,"",name+(on?" on":" off"),()=>{change();SaveSettings();Build();},null,on?Mint:Pale);
     }
     readonly List<Task> pendingProbeDisposals=new List<Task>();
     void DisposeProbe(MicProbe probe){
@@ -790,7 +888,7 @@ class Bar:Window,Forms.IWin32Window {
             barLevel=Math.Max(raw,barLevel*0.72);
             if(barLevel<0.01)barLevel=0;
             micBarFill.Height=barLevel*18.0;
-            micBarFill.Background=barLevel>0.9?Coral:Mint;
+            micBarFill.Background=barLevel>0.9?Coral:Sky;
         }
     }
     void CloseMenu(){
@@ -803,13 +901,12 @@ class Bar:Window,Forms.IWin32Window {
     }
     void MicControl(){
         var ink=mic?Mint:Pale;
-        var baseBg=mic?Paint("1D3938"):Brushes.Transparent;
         var leftContent=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
         if(mic){
-            var glyph=Label("\uE720",ink,16);glyph.FontFamily=new FontFamily("Segoe MDL2 Assets");glyph.Margin=new Thickness(7,0,5,0);
+            var glyph=Label("\uE720",ink,16);glyph.FontFamily=new FontFamily("Segoe MDL2 Assets");glyph.Margin=new Thickness(7,0,5,0);glyph.Width=16;
             leftContent.Children.Add(glyph);
-            micBarFill=new Border{Width=4,Height=0,CornerRadius=new CornerRadius(2),Background=Mint,VerticalAlignment=VerticalAlignment.Bottom};
-            var track=new Border{Width=4,Height=18,CornerRadius=new CornerRadius(2),Background=Paint("122526"),Child=micBarFill,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,6,0)};
+            micBarFill=new Border{Width=4,Height=0,CornerRadius=new CornerRadius(2),Background=Sky,VerticalAlignment=VerticalAlignment.Bottom};
+            var track=new Border{Width=4,Height=18,CornerRadius=new CornerRadius(2),Background=Inset,Child=micBarFill,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,6,0)};
             leftContent.Children.Add(track);
         }else{
             micBarFill=null;
@@ -819,28 +916,28 @@ class Bar:Window,Forms.IWin32Window {
         }
         var toggleBtn=new Border{
             CornerRadius=new CornerRadius(9,0,0,9),Background=Brushes.Transparent,Child=leftContent,
-            Height=38,MinWidth=36,Padding=new Thickness(2,0,1,0),Cursor=Cursors.Hand,
+            Height=30,MinWidth=41,Padding=new Thickness(2,0,1,0),Cursor=Cursors.Hand,
             ToolTip="Microphone "+(mic?"on":"off")
         };
         micToggle=toggleBtn;
-        toggleBtn.MouseEnter+=(s,e)=>toggleBtn.Background=Paint("373E4D");
+        toggleBtn.MouseEnter+=(s,e)=>toggleBtn.Background=Hover;
         toggleBtn.MouseLeave+=(s,e)=>toggleBtn.Background=Brushes.Transparent;
         toggleBtn.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;mic=!mic;SaveSettings();Build();};
 
-        var sep=new Border{Width=1,Height=20,Background=mic?Paint("2D5452"):Paint("393E49"),VerticalAlignment=VerticalAlignment.Center};
+        var sep=new Border{Width=1,Height=20,Background=Edge,VerticalAlignment=VerticalAlignment.Center};
 
         var arrow=new TextBlock{Text="▾",Foreground=ink,FontSize=11,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
         var pickBtn=new Border{
             CornerRadius=new CornerRadius(0,9,9,0),Background=Brushes.Transparent,Child=arrow,
-            Height=38,Width=22,Cursor=Cursors.Hand,ToolTip="Choose microphone"
+            Height=30,Width=22,Cursor=Cursors.Hand,ToolTip="Choose microphone"
         };
-        pickBtn.MouseEnter+=(s,e)=>pickBtn.Background=Paint("373E4D");
+        pickBtn.MouseEnter+=(s,e)=>pickBtn.Background=Hover;
         pickBtn.MouseLeave+=(s,e)=>pickBtn.Background=Brushes.Transparent;
         pickBtn.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;MicMenu();};
 
         var split=new StackPanel{Orientation=Orientation.Horizontal};
         split.Children.Add(toggleBtn);split.Children.Add(sep);split.Children.Add(pickBtn);
-        micAnchor=new Border{CornerRadius=new CornerRadius(9),Background=baseBg,Child=split,Height=38,Margin=new Thickness(2,0,2,0)};
+        micAnchor=new Border{CornerRadius=new CornerRadius(9),Background=Inset,BorderThickness=new Thickness(1),BorderBrush=mic?Mint:Edge,Effect=mic?ToolBloom:null,Child=split,Height=32,Margin=new Thickness(2,0,2,0)};
         row.Children.Add(micAnchor);
     }
     void MicMenu(){
@@ -854,11 +951,11 @@ class Bar:Window,Forms.IWin32Window {
         header.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
         header.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
         var hTitle=new TextBlock{Text="Microphone",Foreground=Pale,FontSize=12,FontWeight=FontWeights.SemiBold};
-        var hLive=new TextBlock{Text="Live level",Foreground=Paint("858D9F"),FontSize=11,VerticalAlignment=VerticalAlignment.Center};
+        var hLive=new TextBlock{Text="Live level",Foreground=Muted,FontSize=11,VerticalAlignment=VerticalAlignment.Center};
         Grid.SetColumn(hTitle,0);Grid.SetColumn(hLive,1);
         header.Children.Add(hTitle);header.Children.Add(hLive);
         items.Children.Add(header);
-        items.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,0,8,4)});
+        items.Children.Add(new Border{Background=Edge,Height=1,Margin=new Thickness(8,0,8,4)});
 
         List<MicDevice> mics=null;
         try{mics=AudioDevices.ListMics();}
@@ -881,22 +978,21 @@ class Bar:Window,Forms.IWin32Window {
                 foreach(var kv in probes)sharedPeaks[kv.Key]=kv.Value.Failed?0f:kv.Value.ConsumePeak();
             });
             MicDevice def=mics.Find(x=>x.IsDefault);
-            if(def==null)items.Children.Add(Label("No default microphone set",Paint("858D9F"),13));
+            if(def==null)items.Children.Add(Label("No default microphone set",Muted,13));
             else{
                 bool matchesActive=!string.IsNullOrEmpty(micId) && mics.Exists(x=>x.Id==micId);
                 string defSub=(!string.IsNullOrEmpty(micId) && !matchesActive)?"Unplugged · using "+def.Name:def.Name;
                 MicMenuRowShared(items,"Default microphone",defSub,"",!matchesActive,probes[def.Id],()=>sharedPeaks[def.Id]);
             }
-            items.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,4,8,4)});
+            items.Children.Add(new Border{Background=Edge,Height=1,Margin=new Thickness(8,4,8,4)});
             foreach(var d in mics){
                 string devId=d.Id;
                 MicMenuRowShared(items,d.Name,null,devId,micId==devId,probes[devId],()=>sharedPeaks[devId]);
             }
             meterTimer.Start();
         }
-        var screen=Forms.Screen.FromHandle(hwnd).WorkingArea;
         double anchorLeft=micAnchor!=null?Left+micAnchor.TranslatePoint(new Point(0,0),this).X:Left;
-        menu.OpenAt(anchorLeft,screen.Bottom/dpiScale,screen.Left/dpiScale,screen.Right/dpiScale);
+        menu.OpenAt(anchorLeft,dpiScale);
     }
     void MicMenuRowShared(StackPanel parent,string title,string subtitle,string id,bool selected,MicProbe probe,Func<float> readPeak){
         var grid=new Grid();
@@ -918,7 +1014,7 @@ class Bar:Window,Forms.IWin32Window {
         textStack.Children.Add(titleBlock);
         if(!string.IsNullOrEmpty(subtitle)){
             textStack.Children.Add(new TextBlock{
-                Text=subtitle,Foreground=Paint("858D9F"),FontSize=11,
+                Text=subtitle,Foreground=Muted,FontSize=11,
                 MaxWidth=215,TextTrimming=TextTrimming.CharacterEllipsis
             });
         }
@@ -926,7 +1022,7 @@ class Bar:Window,Forms.IWin32Window {
 
         var meterHost=new Grid{Width=66,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(6,0,6,0)};
         var fill=new Border{Width=0,Height=7,CornerRadius=new CornerRadius(3.5),Background=Mint,HorizontalAlignment=HorizontalAlignment.Left};
-        var track=new Border{Width=66,Height=7,CornerRadius=new CornerRadius(3.5),Background=Paint("2A2F3B"),Child=fill};
+        var track=new Border{Width=66,Height=7,CornerRadius=new CornerRadius(3.5),Background=Inset,Child=fill};
         var unavailable=new TextBlock{Text="Unavailable",Foreground=Coral,FontSize=10.5,HorizontalAlignment=HorizontalAlignment.Right,Visibility=Visibility.Collapsed};
         meterHost.Children.Add(track);meterHost.Children.Add(unavailable);
         Grid.SetColumn(meterHost,2);grid.Children.Add(meterHost);
@@ -952,7 +1048,7 @@ class Bar:Window,Forms.IWin32Window {
             Margin=new Thickness(2,1,2,1),Cursor=Cursors.Hand,
             ToolTip=string.IsNullOrEmpty(subtitle)?title:title+" ("+subtitle+")"
         };
-        b.MouseEnter+=(s,e)=>b.Background=Paint("373E4D");
+        b.MouseEnter+=(s,e)=>b.Background=Inset;
         b.MouseLeave+=(s,e)=>b.Background=Brushes.Transparent;
         b.MouseLeftButtonUp+=(s,e)=>{
             e.Handled=true;
@@ -960,6 +1056,72 @@ class Bar:Window,Forms.IWin32Window {
             SaveSettings();CloseMenu();Build();
         };
         parent.Children.Add(b);
+    }
+    void AddCustomDelayRow(StackPanel items,bool forSnap,int initial,Action<int> apply){
+        bool isCustom=!forSnap && Array.IndexOf(new[]{0,1,3,5,10},delay)<0;
+        string triggerText=isCustom?"Custom ("+delay+"s)":"Custom\u2026";
+        int min=forSnap?1:0;
+        string hint="Enter a custom delay ("+min+"-300s)";
+        items.MinWidth=148;
+        items.Children.Add(new Border{Height=1,Background=Edge,Margin=new Thickness(6,4,6,4)});
+        var row=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,
+            Visibility=Visibility.Collapsed,Margin=new Thickness(4,3,4,3)};
+        var host=new FrameworkElementFactory(typeof(ScrollViewer),"PART_ContentHost");
+        var box=new TextBox{
+            Template=new ControlTemplate(typeof(TextBox)){VisualTree=host},
+            Text=initial.ToString(),Width=40,Background=Brushes.Transparent,Foreground=Primary,
+            BorderThickness=new Thickness(0),CaretBrush=Primary,FontSize=14,FontWeight=FontWeights.SemiBold,
+            TextAlignment=TextAlignment.Center,FocusVisualStyle=null,AllowDrop=false,
+            VerticalContentAlignment=VerticalAlignment.Center,MaxLength=3
+        };
+        var content=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+        content.Children.Add(box);
+        var unit=Label("sec",Muted,12);unit.Margin=new Thickness(2,0,0,0);
+        content.Children.Add(unit);
+        var field=new Border{Child=content,Background=Inset,BorderBrush=Edge,BorderThickness=new Thickness(1),
+            CornerRadius=new CornerRadius(8),Height=32,Padding=new Thickness(4,0,10,0),ToolTip=hint,Cursor=Cursors.IBeam};
+        field.MouseLeftButtonDown+=(s,e)=>box.Focus();
+        var go=new Border{Child=Label(forSnap?"Go":"Set",Dark,13),Background=Mint,CornerRadius=new CornerRadius(8),
+            Height=32,Width=50,Margin=new Thickness(8,0,0,0),Cursor=Cursors.Hand,Focusable=true};
+        ((TextBlock)go.Child).HorizontalAlignment=HorizontalAlignment.Center;
+        go.MouseEnter+=(s,e)=>go.Effect=ToolBloom;
+        go.MouseLeave+=(s,e)=>go.Effect=null;
+        Func<string,bool> digits=text=>{
+            foreach(char c in text)if(c<'0'||c>'9')return false;
+            return text.Length>0;
+        };
+        Func<int> seconds=()=>{
+            int value;
+            return digits(box.Text)&&int.TryParse(box.Text,out value)&&value>=min&&value<=300?value:-1;
+        };
+        Action refresh=()=>field.BorderBrush=seconds()<0?Coral:box.IsKeyboardFocused?Sky:Edge;
+        box.TextChanged+=(s,e)=>refresh();
+        box.IsKeyboardFocusedChanged+=(s,e)=>refresh();
+        Action submit=()=>{
+            int value=seconds();
+            if(value<0){box.Focus();box.SelectAll();return;}
+            apply(value);
+        };
+        go.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;submit();};
+        box.PreviewTextInput+=(s,e)=>e.Handled=!digits(e.Text);
+        DataObject.AddPastingHandler(box,(s,e)=>{
+            string text=e.DataObject.GetData(DataFormats.UnicodeText) as string;
+            if(text==null||!digits(text)||box.Text.Length-box.SelectionLength+text.Length>3)e.CancelCommand();
+            else e.FormatToApply=DataFormats.UnicodeText;
+        });
+        row.PreviewKeyDown+=(s,e)=>{
+            if(e.Key==Key.Enter||(e.Key==Key.Space&&go.IsKeyboardFocused)){e.Handled=true;submit();}
+            else if(e.Key==Key.Escape){e.Handled=true;CloseMenu();}
+            else if(e.Key==Key.Space)e.Handled=true;
+        };
+        row.Children.Add(field);row.Children.Add(go);
+        Border trigger=null;
+        trigger=Button(isCustom?"\uE73E":"",triggerText,hint,()=>{
+            trigger.Visibility=Visibility.Collapsed;
+            row.Visibility=Visibility.Visible;
+            Dispatcher.BeginInvoke(new Action(()=>{box.Focus();box.SelectAll();}),DispatcherPriority.Input);
+        },null,isCustom?Mint:Pale,items);
+        items.Children.Add(row);
     }
     void SnapDelayMenu(){
         bool was=openMenu=="snapDelay";CloseMenu();if(was)return;
@@ -969,7 +1131,8 @@ class Bar:Window,Forms.IWin32Window {
             string text=value==1?"1 second":value+" seconds";
             Button("",text,text,()=>StartSnapDelay(value),null,Pale,items);
         }
-        menu.Open(Forms.Screen.FromHandle(hwnd).WorkingArea.Bottom/dpiScale,235);
+        AddCustomDelayRow(items,true,15,StartSnapDelay);
+        menu.OpenAt(Left+ActualWidth-Halo-235,dpiScale);
     }
     void Options(){
         bool was=openMenu=="delay";CloseMenu();if(was)return;
@@ -979,7 +1142,8 @@ class Bar:Window,Forms.IWin32Window {
             string text=value==0?"No delay":value==1?"1 second":value+" seconds";
             Button(value==delay?"\uE73E":"",text,text,()=>{delay=value;SaveSettings();CloseMenu();Build();},null,value==delay?Mint:Pale,items);
         }
-        menu.Open(Forms.Screen.FromHandle(hwnd).WorkingArea.Bottom/dpiScale,235);
+        AddCustomDelayRow(items,false,delay>0?delay:15,v=>{delay=v;SaveSettings();CloseMenu();Build();});
+        menu.OpenAt(Left+ActualWidth-Halo-235,dpiScale);
     }
     void SettingRow(StackPanel parent,string title,string tip,Func<bool> get,Action<bool> set){
         var grid=new Grid();
@@ -992,14 +1156,14 @@ class Bar:Window,Forms.IWin32Window {
         grid.Children.Add(text);grid.Children.Add(track);
         Action sync=()=>{
             bool on=get();
-            text.Foreground=on?Brushes.White:Pale;
-            track.Background=on?Mint:Paint("393E49");
+            text.Foreground=on?Primary:Pale;
+            track.Background=on?Mint:Edge;track.Effect=on?Bloom:null;
             knob.Background=on?Dark:Pale;
             knob.HorizontalAlignment=on?HorizontalAlignment.Right:HorizontalAlignment.Left;
         };
         sync();
         var b=new Border{CornerRadius=new CornerRadius(9),Background=Brushes.Transparent,Child=grid,Height=38,Padding=new Thickness(4,0,6,0),Margin=new Thickness(2,1,2,1),Cursor=Cursors.Hand,ToolTip=tip};
-        b.MouseEnter+=(s,e)=>b.Background=Paint("373E4D");
+        b.MouseEnter+=(s,e)=>b.Background=Inset;
         b.MouseLeave+=(s,e)=>b.Background=Brushes.Transparent;
         b.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;set(!get());sync();};
         parent.Children.Add(b);
@@ -1023,7 +1187,7 @@ class Bar:Window,Forms.IWin32Window {
         items.Children.Add(line);
         line.Children.Add(Label("Capture shortcut",Pale));
         var text=Label(ShortcutText,Mint,13);
-        var pill=new Border{Background=Paint("2A303E"),CornerRadius=new CornerRadius(10),Height=32,
+        var pill=new Border{Background=Inset,BorderBrush=Edge,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(10),Height=32,
             Child=text,Cursor=Cursors.Hand,Margin=new Thickness(10,0,0,0)};
         line.Children.Add(pill);
         pill.MouseLeftButtonUp+=(s,e)=>{
@@ -1078,7 +1242,9 @@ class Bar:Window,Forms.IWin32Window {
             bool offer=available&&background!=BackgroundOperation.CheckingUpdate&&background!=BackgroundOperation.ApplyingUpdate;
             updateLabel.Text=offer?"Update to "+availableUpdateVersion:updateStatus;
             updateLabel.Foreground=offer?Dark:Mint;
-            updateButton.Background=offer?Mint:Paint("1D3938");
+            updateButton.Background=offer?Mint:Inset;
+            updateButton.BorderBrush=offer?Mint:Edge;updateButton.BorderThickness=new Thickness(1);
+            updateButton.Effect=offer?Bloom:null;
         }
     }
     void UpdateStatus(string message){
@@ -1101,7 +1267,7 @@ class Bar:Window,Forms.IWin32Window {
     }
     void HelpRow(Grid grid,int rowIndex,string keys,string desc){
         grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
-        var key=new Border{Background=Paint("232732"),CornerRadius=new CornerRadius(5),Padding=new Thickness(6,2,6,2),
+        var key=new Border{Background=Inset,CornerRadius=new CornerRadius(5),Padding=new Thickness(6,2,6,2),
             Margin=new Thickness(0,2,10,2),HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center,
             Child=new TextBlock{Text=keys,Foreground=Mint,FontSize=11,FontWeight=FontWeights.SemiBold}};
         var text=new TextBlock{Text=desc,Foreground=Pale,FontSize=12,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,2,0,2)};
@@ -1111,18 +1277,18 @@ class Bar:Window,Forms.IWin32Window {
     }
     StackPanel BuildHelpBody(){
         var help=new StackPanel{MaxWidth=310,Margin=new Thickness(10,2,10,6)};
-        var how=Label("How it works",Mint,12);how.Margin=new Thickness(2,2,2,4);
+        var how=Label("How it works",Frost,12);how.Margin=new Thickness(2,2,2,4);
         help.Children.Add(how);
         var snapInfo=new TextBlock{Foreground=Pale,FontSize=12,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(2,0,2,6)};
-        snapInfo.Inlines.Add(new Run("Snap: "){Foreground=Brushes.White,FontWeight=FontWeights.SemiBold});
+        snapInfo.Inlines.Add(new Run("Snap: "){Foreground=Primary,FontWeight=FontWeights.SemiBold});
         snapInfo.Inlines.Add("Drag to capture (auto-copies). Markup, click outside to dismiss, or use Delay to re-freeze after a countdown.");
         help.Children.Add(snapInfo);
         var recInfo=new TextBlock{Foreground=Pale,FontSize=12,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(2,0,2,6)};
-        recInfo.Inlines.Add(new Run("Record: "){Foreground=Brushes.White,FontWeight=FontWeights.SemiBold});
-        recInfo.Inlines.Add("Drag a region, pick audio/FPS/countdown, then press Record.");
+        recInfo.Inlines.Add(new Run("Record: "){Foreground=Primary,FontWeight=FontWeights.SemiBold});
+        recInfo.Inlines.Add("Drag a region, pick audio/FPS/countdown, then press Start.");
         help.Children.Add(recInfo);
-        help.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(0,2,0,6)});
-        var keysTitle=Label("Shortcuts",Mint,12);keysTitle.Margin=new Thickness(2,0,2,4);
+        help.Children.Add(new Border{Background=Edge,Height=1,Margin=new Thickness(0,2,0,6)});
+        var keysTitle=Label("Shortcuts",Frost,12);keysTitle.Margin=new Thickness(2,0,2,4);
         help.Children.Add(keysTitle);
         var grid=new Grid{Margin=new Thickness(2,0,2,2)};
         grid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
@@ -1142,26 +1308,28 @@ class Bar:Window,Forms.IWin32Window {
         bool was=openMenu=="settings";CloseMenu();if(was)return;
         openMenu="settings";
         var items=new StackPanel{MinWidth=250};menu=new DelayMenu(this,CloseMenu);StyleWindow(menu,items);
-        var tabs=new StackPanel{Orientation=Orientation.Horizontal};
+        var tabs=new System.Windows.Controls.Primitives.UniformGrid{Rows=1,Columns=2};
         var settingsBody=new StackPanel();
         var helpBody=BuildHelpBody();
-        helpBody.Visibility=Visibility.Collapsed;
+        helpBody.Visibility=Visibility.Hidden;
         Border tabSettings=null,tabHelp=null;
         Action<bool> selectTab=showHelp=>{
-            settingsBody.Visibility=showHelp?Visibility.Collapsed:Visibility.Visible;
-            helpBody.Visibility=showHelp?Visibility.Visible:Visibility.Collapsed;
-            tabSettings.Background=showHelp?Brushes.Transparent:Paint("364451");
-            ((TextBlock)((StackPanel)tabSettings.Child).Children[0]).Foreground=showHelp?Pale:Mint;
-            tabHelp.Background=showHelp?Paint("364451"):Brushes.Transparent;
-            ((TextBlock)((StackPanel)tabHelp.Child).Children[0]).Foreground=showHelp?Mint:Pale;
+            settingsBody.Visibility=showHelp?Visibility.Hidden:Visibility.Visible;
+            helpBody.Visibility=showHelp?Visibility.Visible:Visibility.Hidden;
+            tabSettings.Background=showHelp?Brushes.Transparent:Mint;
+            tabSettings.Effect=showHelp?null:Bloom;
+            ((TextBlock)((StackPanel)tabSettings.Child).Children[0]).Foreground=showHelp?Pale:Dark;
+            tabHelp.Background=showHelp?Mint:Brushes.Transparent;
+            tabHelp.Effect=showHelp?Bloom:null;
+            ((TextBlock)((StackPanel)tabHelp.Child).Children[0]).Foreground=showHelp?Dark:Pale;
         };
-        tabSettings=Button("","Settings","App settings",()=>selectTab(false),Paint("364451"),Mint,tabs);
+        tabSettings=Button("","Settings","App settings",()=>selectTab(false),Mint,Dark,tabs);
         tabSettings.Height=28;tabSettings.CornerRadius=new CornerRadius(10);
         tabHelp=Button("","Help","How to use & shortcuts",()=>selectTab(true),Brushes.Transparent,Pale,tabs);
         tabHelp.Height=28;tabHelp.CornerRadius=new CornerRadius(10);
-        items.Children.Add(new Border{Background=Paint("0F1219"),CornerRadius=new CornerRadius(12),Padding=new Thickness(2),
-            HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(10,4,10,6),Child=tabs});
-        items.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,0,8,4)});
+        items.Children.Add(new Border{Background=Inset,BorderBrush=Edge,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),Padding=new Thickness(2),
+            Margin=new Thickness(10,4,10,6),Child=tabs});
+        items.Children.Add(new Border{Background=Edge,Height=1,Margin=new Thickness(8,0,8,4)});
         bool enabled;
         string error;
         if(!TryGetStartup(out enabled,out error))ErrorNote(settingsBody,"Could not read Windows startup: "+error);
@@ -1177,7 +1345,7 @@ class Bar:Window,Forms.IWin32Window {
             item.HorizontalAlignment=HorizontalAlignment.Left;
             if(!selected)item.Margin=new Thickness(26,0,2,0);
         }
-        settingsBody.Children.Add(new Border{Background=Paint("393E49"),Height=1,Margin=new Thickness(8,4,8,4)});
+        settingsBody.Children.Add(new Border{Background=Edge,Height=1,Margin=new Thickness(8,4,8,4)});
         var updates=new StackPanel{Orientation=Orientation.Horizontal};
         updates.Children.Add(Label("Version "+AppVersion,Pale,12));
         var status=updateLabel=Label(updateStatus,Mint,13);
@@ -1186,19 +1354,26 @@ class Bar:Window,Forms.IWin32Window {
         RefreshUpdateControls();
         check.MouseLeftButtonUp+=(s,e)=>{e.Handled=true;CheckUpdates();};
         updates.Children.Add(check);settingsBody.Children.Add(updates);
-        items.Children.Add(settingsBody);
-        items.Children.Add(helpBody);
-        var screen=Forms.Screen.FromHandle(hwnd).WorkingArea;
-        menu.OpenAt(Left+ActualWidth-360,screen.Bottom/dpiScale,screen.Left/dpiScale,screen.Right/dpiScale);
+        // Both tabs share one cell so the popup always fits the larger one.
+        var bodies=new Grid();
+        bodies.Children.Add(settingsBody);bodies.Children.Add(helpBody);
+        items.Children.Add(bodies);
+        menu.OpenAt(Left+ActualWidth-Halo-360,dpiScale);
     }
     void ModePill(){
         var group=new StackPanel{Orientation=Orientation.Horizontal};
         foreach(var next in new[]{CaptureMode.Snap,CaptureMode.Record}){
-            bool selected=next==mode;
-            var b=Button("",next.ToString(),next+" · "+ShortcutText,()=>SwitchMode(next),selected?Paint("364451"):null,selected?Mint:Pale,group);
-            b.Height=32;b.CornerRadius=new CornerRadius(12);
+            bool selected=next==mode,repeat=false;
+            Border b;
+            if(next==CaptureMode.Record&&selected&&state==AppState.Ready){
+                // Start appears under the pointer that just chose Rec, so a double-click must not begin recording.
+                b=Button("\uE768","Start","Start recording  ·  Enter",()=>{if(!repeat)Countdown();},RecordFill,RecordInk,group);
+                b.PreviewMouseLeftButtonDown+=(s,e)=>repeat=e.ClickCount>1;
+            }else b=Button("",next==CaptureMode.Record?"Rec":"Snap",next+" · "+ShortcutText,()=>SwitchMode(next),selected?Mint:null,selected?Dark:Pale,group);
+            if(next==CaptureMode.Record)b.MinWidth=80; // fits Start
+            b.Height=26;b.CornerRadius=new CornerRadius(8);
         }
-        row.Children.Add(new Border{Background=Paint("0F1219"),CornerRadius=new CornerRadius(15),Padding=new Thickness(2),
+        row.Children.Add(new Border{Background=Inset,BorderBrush=Edge,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),Padding=new Thickness(2),
             VerticalAlignment=VerticalAlignment.Center,Child=group,Margin=new Thickness(0,0,5,0)});
     }
     void SetPen(Color color){
@@ -1228,7 +1403,7 @@ class Bar:Window,Forms.IWin32Window {
         var pop=new ColorPickerPopover(customColor,c=>{
             customColor=c;SetPen(c);
             dot.Background=new SolidColorBrush(c);
-            ((TextBlock)dot.Child).Foreground=c.R+c.G+c.B>390?Dark:Brushes.White;
+            ((TextBlock)dot.Child).Foreground=c.R+c.G+c.B>390?Dark:Primary;
         },()=>{
             customColor=saved;customSelected=selected;
             SetPen(previous);SetTool(previousTool);Build();
@@ -1247,11 +1422,11 @@ class Bar:Window,Forms.IWin32Window {
     void Swatch(string name,Color color,bool custom=false){
         bool selected=!tool.Erasing&&customSelected==custom&&penColor==color;
         var dot=new Border{Background=new SolidColorBrush(color),Width=21,Height=21,CornerRadius=new CornerRadius(11),
-            BorderThickness=new Thickness(1),BorderBrush=Paint("88909F")};
-        if(custom)dot.Child=new TextBlock{Text="+",Foreground=color.R+color.G+color.B>390?Dark:Brushes.White,
+            BorderThickness=new Thickness(1),BorderBrush=Muted};
+        if(custom)dot.Child=new TextBlock{Text="+",Foreground=color.R+color.G+color.B>390?Dark:Primary,
             HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,FontWeight=FontWeights.Bold};
         var ring=new Border{Width=31,Height=31,CornerRadius=new CornerRadius(16),BorderThickness=new Thickness(2),
-            BorderBrush=selected?Mint:Brushes.Transparent,Background=Brushes.Transparent,Child=dot,
+            BorderBrush=selected?Sky:Brushes.Transparent,Background=Brushes.Transparent,Child=dot,
             Margin=new Thickness(2,0,2,0),Cursor=Cursors.Hand,ToolTip=custom?"Custom · Click again to choose a color":name};
         if(custom){
             customRing=ring;
@@ -1281,6 +1456,23 @@ class Bar:Window,Forms.IWin32Window {
         SetTool(new InkToolState(InkInteraction.Draw,shape));
         Build();
     }
+    static Canvas ShapeIcon(InkShape shape,Color color){
+        Geometry data;
+        switch(shape){
+            case InkShape.Arrow:data=Geometry.Parse("M2,16 L16,2 M6,2 H16 V12");break;
+            case InkShape.Box:data=new RectangleGeometry(new Rect(2,3,14,12));break;
+            case InkShape.Circle:data=new EllipseGeometry(new Point(9,9),7,7);break;
+            default:data=Geometry.Parse("M2,13 C5,13 5,3 8,3 S8,15 11,15 S14,6 16,6");break;
+        }
+        var icon=new Canvas{Width=18,Height=18,VerticalAlignment=VerticalAlignment.Center};
+        // Give dark inks a narrow light rim against the menu surface.
+        Action<Brush,double> stroke=(ink,width)=>icon.Children.Add(new System.Windows.Shapes.Path{
+            Data=data,Stroke=ink,StrokeThickness=width,StrokeLineJoin=PenLineJoin.Round,
+            StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round});
+        if(0.213*color.R+0.715*color.G+0.072*color.B<85)stroke(Muted,3.5);
+        stroke(new SolidColorBrush(color),2);
+        return icon;
+    }
     void ShapesMenu(){
         bool was=openMenu=="shapes";CloseMenu();if(was)return;
         openMenu="shapes";
@@ -1288,19 +1480,29 @@ class Bar:Window,Forms.IWin32Window {
         foreach(InkShape shape in Enum.GetValues(typeof(InkShape))){
             bool selected=shape==tool.Shape;
             string title=shape==InkShape.Freehand?"Freehand (Pen)":shape.ToString();
-            Button(selected?"\uE73E":"",title,title,()=>SelectShape(shape),null,selected?Mint:Pale,items);
+            var item=Button("","",title,()=>SelectShape(shape),null,null,items);
+            var line=new DockPanel{Margin=new Thickness(9,0,9,0)};
+            line.Children.Add(ShapeIcon(shape,penColor));
+            var check=Label("\uE73E",Mint,14);
+            check.FontFamily=new FontFamily("Segoe MDL2 Assets");
+            check.Visibility=selected?Visibility.Visible:Visibility.Hidden;
+            check.Margin=new Thickness(0);
+            DockPanel.SetDock(check,Dock.Right);line.Children.Add(check);
+            var label=Label(title,selected?Mint:Pale);
+            label.Margin=new Thickness(12,0,18,0);line.Children.Add(label);
+            item.Child=line;
         }
-        var screen=Forms.Screen.FromHandle(hwnd).WorkingArea;
         double x=Left+shapesButton.TranslatePoint(new Point(),this).X;
-        menu.OpenAt(x,screen.Bottom/dpiScale,screen.Left/dpiScale,screen.Right/dpiScale);
+        menu.OpenAt(x,dpiScale);
     }
     void InkTools(){
         Swatch("Red",Color.FromRgb(255,69,84));Swatch("Blue",Color.FromRgb(59,130,246));
         Swatch("Black",Color.FromRgb(20,22,27));Swatch("Custom",customColor,true);
         bool armed=!tool.Erasing&&tool.Shape!=InkShape.Freehand;
-        shapesButton=Button("",(armed?tool.Shape.ToString():"Shapes")+" \u25BE","Shapes · Hold Shift to constrain",ShapesMenu,
-            armed?Paint("1D3938"):null,armed?Mint:Pale);
-        Button("\uE75C","","Erase lines",ToggleEraser,tool.Erasing?Paint("1D3938"):null,tool.Erasing?Mint:Pale);
+        shapesButton=Button("",(tool.Shape==InkShape.Freehand?"Shapes":tool.Shape.ToString())+" \u25BE","Shapes · Hold Shift to constrain",ShapesMenu,
+            null,armed?Mint:Pale);
+        shapesButton.MinWidth=84; // fits "Shapes ▾"
+        Button("\uE75C","","Erase lines",ToggleEraser,null,tool.Erasing?Mint:Pale);
         undoButton=Button("\uE7A7","",Choosing?"Undo · Ctrl+Z":"Undo",()=>{if(Choosing)UndoSnap();else liveInk.Undo();});
         clearButton=Button("\uE74D","","Clear",()=>{if(Choosing)sel.ClearStrokes();else liveInk.Clear();});
         RefreshInk();
@@ -1315,7 +1517,7 @@ class Bar:Window,Forms.IWin32Window {
     }
     void SnapOptions(){
         Button("pointer","","Show pointer"+(snapCursor?" on":" off"),ToggleSnapCursor,
-            snapCursor?Paint("1D3938"):null,snapCursor?Mint:Pale);
+            null,snapCursor?Mint:Pale);
         Button("\uE916","Delay  \u25BE","Delayed snap",SnapDelayMenu);
     }
     void RecordOptions(){
@@ -1323,7 +1525,7 @@ class Bar:Window,Forms.IWin32Window {
         MicControl();
         Toggle("pointer","Show pointer",cursor,()=>cursor=!cursor);
         Button("",fps+" fps","Switch frame rate",()=>{fps=90-fps;SaveSettings();Build();});
-        Button("\uE916",(delay==0?"Off":delay+"s")+"  ▾","Countdown before recording",Options);
+        Button("\uE916",(delay==0?"Off":delay+"s")+"  ▾","Countdown before recording",Options).MinWidth=88; // fits "Off  ▾" and "10s  ▾"
     }
     void ToggleSnapCursor(){
         snapCursor=!snapCursor;SaveSettings();
@@ -1343,19 +1545,18 @@ class Bar:Window,Forms.IWin32Window {
             if(state==AppState.Selecting){
                 if(mode==CaptureMode.Snap){
                     row.Children.Add(Label("SnapJaw",Mint,16));Divider();
-                    row.Children.Add(Label("Drag to select an area",Brushes.White));
+                    row.Children.Add(Label("Drag to select an area",Primary));
                     Divider();SnapOptions();
                 }else{
-                    row.Children.Add(Label("Drag to select an area",Brushes.White));
+                    row.Children.Add(Label("Drag to select an area",Primary));
                     Divider();RecordOptions();
                 }
                 Divider();
             }else if(mode==CaptureMode.Snap){
-                Button("\uE74E","Save","Save PNG · Enter / Ctrl+S",SaveSnap,Mint,Dark);
+                Button("\uE74E","Save","Save PNG · Enter / Ctrl+S",SaveSnap);
                 dimensions=Label("",Pale,12);row.Children.Add(dimensions);Divider();
                 InkTools();Divider();SnapOptions();Divider();
             }else{
-                Button("\uE7C8","Record","Start recording  ·  Enter",Countdown,Coral,Dark);
                 dimensions=Label("",Pale,12);row.Children.Add(dimensions);Divider();
                 RecordOptions();
                 Divider();
@@ -1366,20 +1567,23 @@ class Bar:Window,Forms.IWin32Window {
             var overlay=new Grid();
             settingsGear.Child=overlay;
             overlay.Children.Add(icon);
-            updateDot=new Border{Width=6,Height=6,CornerRadius=new CornerRadius(3),Background=Paint("EF4444"),
-                HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,6,3,0)};
+            updateDot=new Border{Width=8,Height=8,CornerRadius=new CornerRadius(4),Background=AlertDot,Effect=AlertBloom,IsHitTestVisible=false,
+                HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,4,2,0)};
             overlay.Children.Add(updateDot);
             RefreshUpdateControls();
             Button("\uE711","","Cancel  ·  Esc",Cancel);
         }else{
-            time=Label("",Brushes.White,15);row.Children.Add(time);
+            time=Label("",Primary,15);row.Children.Add(time);
+            // Fits the widest text of each state: "Snap in 10s", "Starting in 10s" or "Paused  00:00:00".
+            if(state==AppState.Delay)time.MinWidth=mode==CaptureMode.Snap?78:98;
+            else if(state==AppState.Live||state==AppState.Paused)time.MinWidth=116;
             if(state==AppState.Delay)Button("\uE711","Cancel","Cancel countdown",Cancel);
             if(state==AppState.Live||state==AppState.Paused){
                 bool live=state==AppState.Live;
-                Button(live?"\uE769":"\uE768",live?"Pause":"Resume","Ctrl + Shift + P",Pause,null,Mint);
+                Button(live?"\uE769":"\uE768",live?"Pause":"Resume","Ctrl + Shift + P",Pause,null,Mint).MinWidth=98; // fits Resume
                 Button("\uE71A","Stop","Save  ·  "+ShortcutText,Stop,Coral,Dark);Divider();
                 bool drawing=tool.Active;
-                Button("\uE70F","Draw","Ctrl + Shift + D",ToggleDraw,drawing?Mint:null,drawing?Dark:Pale);
+                Button("\uE70F","Draw","Ctrl + Shift + D",ToggleDraw,null,drawing?Mint:Pale);
                 InkTools();
             }
             UpdateTime();
@@ -1404,25 +1608,28 @@ class Bar:Window,Forms.IWin32Window {
         if(state==AppState.Ready)dimensions.Text=r.Width+" × "+r.Height;
         double k=dpiScale;
         var screen=(r.IsEmpty?Forms.Screen.FromPoint(Forms.Cursor.Position):Forms.Screen.FromRectangle(r)).WorkingArea;
-        var content=(UIElement)Content;
-        content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
-        double w=content.DesiredSize.Width,h=content.DesiredSize.Height;
-        double x=(r.IsEmpty?screen.Left+screen.Width/2:r.Left+r.Width/2)/k-w/2;
+        var size=FaceSize(this);
+        double w=size.Width,h=size.Height;
+        var anchor=state==AppState.Paused?AppState.Live:state;
+        bool keep=placedState==anchor&&placedBox==r&&placedScreen==screen;
+        double x=keep?placedX:(r.IsEmpty?screen.Left+screen.Width/2:r.Left+r.Width/2)/k-w/2;
         double left=Math.Max(screen.Left/k,Math.Min(x,screen.Right/k-w));
-        double y=r.IsEmpty?screen.Top/k+40:r.Bottom/k+12;
-        if(y+h>screen.Bottom/k)y=r.Top/k-h-12;
+        bool protectCapture=!excluded&&(state==AppState.Live||state==AppState.Saving);
+        double gap=protectCapture?Halo+1:12;
+        double y=r.IsEmpty?screen.Top/k+40:r.Bottom/k+gap;
+        if(y+h>screen.Bottom/k)y=r.Top/k-h-gap;
         if(y<screen.Top/k){
             y=screen.Bottom/k-h-12;
             if(state==AppState.Ready&&mode==CaptureMode.Record&&!excluded){
                 var hint=Label(ShortcutText+" to stop",Mint,12);
                 row.Children.Add(hint);
-                content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
-                w=content.DesiredSize.Width;
-                left=Math.Max(screen.Left/k,Math.Min((r.Left+r.Width/2)/k-w/2,screen.Right/k-w));
+                w=FaceSize(this).Width;
+                left=Math.Max(screen.Left/k,Math.Min(x,screen.Right/k-w));
             }
         }
-        if((state==AppState.Live||state==AppState.Saving)&&!excluded&&r.IntersectsWith(new R((int)(left*k),(int)(y*k),(int)(w*k),(int)(h*k)))){Hide();return;}
-        Left=left;Top=y;
+        placedState=anchor;placedBox=r;placedScreen=screen;placedX=left;
+        if(protectCapture&&r.IntersectsWith(new R((int)((left-Halo)*k),(int)((y-Halo)*k),(int)((w+2*Halo)*k),(int)((h+2*Halo)*k)))){Hide();return;}
+        Left=left-Halo;Top=y-Halo;
         if(!IsVisible)Show();
         if(Choosing)RaiseBar();
         UpdateLayout();
@@ -1591,7 +1798,7 @@ class Bar:Window,Forms.IWin32Window {
         SetTool(tool.With(InkInteraction.Draw));
         ReleaseFrozen();
         move=null;rec=null;captureBox=R.Empty;
-        row.IsEnabled=true;UpdateTray();state=AppState.Idle;
+        row.IsEnabled=true;UpdateTray();state=placedState=AppState.Idle;
         Hide();
     }
     void Fail(Exception e){

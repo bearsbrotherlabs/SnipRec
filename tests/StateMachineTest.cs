@@ -87,14 +87,34 @@ class StateMachineTest {
             Check(input.Stops==1 && input.Disposals==1,"audio stopped exactly once");
         }
     }
+    static Rect FaceBounds(Window w){
+        var face=(Controls.Border)w.Content;
+        var origin=face.TranslatePoint(new Point(),w);
+        return new Rect(w.Left+origin.X,w.Top+origin.Y,face.ActualWidth,face.ActualHeight);
+    }
     static void Grip(){
         int drops=0,moves=0;
         bool accept=true;
         using(var g=new RecordingGrip(()=>accept,b=>moves++,b=>drops++)){
+            var screen=Forms.Screen.PrimaryScreen.Bounds;
+            var box=new R(screen.Left+100,screen.Top+100,160,120);
+            using(var outline=new RecordingOutline(box)){
+                outline.Show();g.MoveTo(box);
+                outline.UpdateLayout();g.UpdateLayout();
+                var ring=Get<Controls.Border>(outline,"ring");
+                Check(ring.BorderBrush==Bar.Coral&&ring.Effect==Bar.OutlineBloom,"recording outline");
+                foreach(Window overlay in new Window[]{outline,g}){
+                    var clip=((Controls.Canvas)overlay.Content).Clip;
+                    var inside=overlay.PointFromScreen(new Point(box.Left+80,box.Top+1));
+                    Check(!clip.FillContains(inside)&&clip.FillContains(overlay.PointFromScreen(
+                        new Point(box.Left+80,box.Top-1))),"recording glow excludes capture");
+                }
+                g.Hide();
+            }
             var timer=Get<Forms.Timer>(g,"dragTimer");
-            var down=new Forms.MouseEventArgs(Forms.MouseButtons.Left,1,0,0,0);
+            Check(Get<Controls.Border>(g,"pill").Effect==Bar.Bloom,"grip glow");
             for(int i=0;i<3;i++){
-                Call(g,"OnMouseDown",down);
+                Call(g,"BeginPress");
                 var p=Get<System.Drawing.Point>(g,"anchor");
                 Call(g,"TrackPoint",p);
                 Check(Get<GripState>(g,"state")==GripState.PendingThreshold && timer.Enabled,"pending");
@@ -253,8 +273,8 @@ class StateMachineTest {
         }
         Check(ColorPickerPopover.FromHsv(1,1,1)==Colors.Red,"hue wraps");
         Color parsed;
-        foreach(string code in new[]{"#68E6C3","68e6c3"})
-            Check(ColorPickerPopover.TryHex(code,out parsed)&&parsed==Color.FromRgb(104,230,195),"mint "+code);
+        foreach(string code in new[]{"#E0F2FE","e0f2fe"})
+            Check(ColorPickerPopover.TryHex(code,out parsed)&&parsed==Color.FromRgb(224,242,254),"ice white "+code);
         foreach(string code in new[]{null,"","#","123","12345","1234567","#12345678","GG0000"," 12345","##ABCDE","12345\0"})
             Check(!ColorPickerPopover.TryHex(code,out parsed),"invalid hex "+code);
     }
@@ -283,8 +303,8 @@ class StateMachineTest {
         Check(field.Text=="#FABC36","initial hex");
         Get<Controls.StackPanel>(pop,"swatches").Children[0].RaiseEvent(
             new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){RoutedEvent=UIElement.MouseLeftButtonUpEvent});
-        verify(Color.FromRgb(104,230,195));
-        Check(field.Text=="#68E6C3","quick pick formats hex");
+        verify(Color.FromRgb(224,242,254));
+        Check(field.Text=="#E0F2FE","quick pick formats hex");
         field.Text="abcdef";
         verify(Color.FromRgb(171,205,239));
         field.Text="#123";
@@ -328,6 +348,7 @@ class StateMachineTest {
         pop=Get<ColorPickerPopover>(bar,"picker");
         Call(bar,"ShapesMenu");
         Check(!pop.IsVisible&&Get<string>(bar,"openMenu")=="shapes","shapes replaces picker");
+        CheckShapeIcons(bar,gold);
         Call(bar,"CloseMenu");
         ClickSwatch(bar,"Red");
         Set(bar,"liveInk",null);overlay.Close();
@@ -381,6 +402,45 @@ class StateMachineTest {
         var limit=DateTime.UtcNow.AddSeconds(5);
         while(log.Count==0&&DateTime.UtcNow<limit)Pump();
         Check(string.Join(",",log)=="timer"&&last==c,"timer retries");
+    }
+    // Samples the rendered selection, then moves the box and checks which layers repaint.
+    static void Layers(Selection s,bool snap){
+        var box=s.box;
+        var original=box;
+        var screen=Forms.SystemInformation.VirtualScreen;
+        var root=(Controls.Grid)s.Content;
+        var baseLayer=Get<SelectionLayer>(s,"baseLayer");
+        Func<int,int,byte[]> at=(x,y)=>{
+            var image=new System.Windows.Media.Imaging.RenderTargetBitmap(screen.Width,screen.Height,96*s.scale,96*s.scale,System.Windows.Media.PixelFormats.Pbgra32);
+            image.Render(root);
+            var p=new byte[4];
+            image.CopyPixels(new Int32Rect(x-screen.X,y-screen.Y,1,1),p,4,0);
+            return p;
+        };
+        Func<R,byte[]> inside=r=>at(r.X+r.Width/2,r.Y+r.Height/2);
+        Func<R,byte[]> outside=r=>at(r.Right+60,r.Bottom+60);
+        Action<R,string> verify=(r,when)=>{
+            byte[] i=inside(r),o=outside(r);
+            // TestScreen is teal: BGR 128,128,0.
+            if(snap)Check(i[0]==128&&i[3]==255&&o[0]<100&&o[3]==255,"snap crop clear and surroundings shaded "+when);
+            else Check(i[3]==1&&o[3]==0x76,"record hole clear and surroundings shaded "+when);
+        };
+        s.UpdateLayout();verify(box,"before move");
+        int repaints=0;
+        var draw=Get<Action<System.Windows.Media.DrawingContext>>(baseLayer,"draw");
+        Set(baseLayer,"draw",new Action<System.Windows.Media.DrawingContext>(d=>{repaints++;draw(d);}));
+        var tool=s.SnapDrawMode;s.SnapDrawMode=false;
+        double cx=(box.X+box.Width/2)/s.scale-s.Left,cy=(box.Y+box.Height/2)/s.scale-s.Top;
+        Set(s,"drag",s.CreateDrag(new Point(cx,cy)));
+        Call(s,"UpdateDrag",new Point(cx+200,cy+150));
+        s.UpdateLayout();
+        Check(s.box!=box,"layer test moved box");
+        verify(s.box,"after move");
+        Check(snap?repaints==0:repaints>0,"only the record shade repaints with the box");
+        Set(baseLayer,"draw",draw);
+        Call(s,"UpdateDrag",new Point(cx,cy));
+        s.SnapDrawMode=tool;LoseCapture(s);
+        Check(s.box==original,"layer test restored box");
     }
     static Selection ReadySnap(Bar bar,R box){
         bar.Begin();
@@ -515,16 +575,267 @@ class StateMachineTest {
         }
         Set(bar,"state",AppState.Paused);Call(bar,"Build");ClickSwatch(bar,"Red");
     }
+    static Controls.Border ModeButton(Bar bar,CaptureMode mode){
+        var pill=(Controls.Border)Get<Controls.StackPanel>(bar,"row").Children[0];
+        return (Controls.Border)((Controls.StackPanel)pill.Child).Children[(int)mode];
+    }
+    static string ModeText(Controls.Border button){
+        var line=((Controls.StackPanel)button.Child).Children;
+        return ((Controls.TextBlock)line[line.Count-1]).Text;
+    }
+    static Controls.StackPanel MenuItems(Bar bar){
+        return (Controls.StackPanel)((Controls.Border)Get<DelayMenu>(bar,"menu").Content).Child;
+    }
+    static void CheckShapeIcons(Bar bar,Color color){
+        var rows=MenuItems(bar);
+        var names=new[]{"Freehand (Pen)","Arrow","Box","Circle"};
+        Check(rows.Children.Count==names.Length,"four drawing tools");
+        for(int i=0;i<names.Length;i++){
+            var line=(Controls.DockPanel)((Controls.Border)rows.Children[i]).Child;
+            var icon=(Controls.Canvas)line.Children[0];
+            var path=(System.Windows.Shapes.Path)icon.Children[icon.Children.Count-1];
+            var check=(Controls.TextBlock)line.Children[1];
+            Check(((System.Windows.Media.SolidColorBrush)path.Stroke).Color==color
+                &&path.StrokeThickness==2&&!path.Data.Bounds.IsEmpty,"pen tint "+names[i]);
+            Check(((Controls.TextBlock)line.Children[2]).Text==names[i]&&Controls.DockPanel.GetDock(check)==Controls.Dock.Right
+                &&check.IsVisible==((InkShape)i==Get<Selection>(bar,"sel").Tool.Shape),"shape label and check "+names[i]);
+        }
+    }
+    static Controls.TextBox EditDelay(Bar bar,bool snap,out Controls.Border action){
+        Call(bar,snap?"SnapDelayMenu":"Options");
+        var rows=MenuItems(bar).Children;
+        Check(((Controls.Border)rows[rows.Count-3]).Height==1,"delay divider");
+        Click(rows[rows.Count-2]);Pump();
+        var editor=(Controls.StackPanel)rows[rows.Count-1];
+        var field=(Controls.Border)editor.Children[0];
+        var input=(Controls.TextBox)((Controls.StackPanel)field.Child).Children[0];
+        action=(Controls.Border)editor.Children[1];
+        Check(field.CornerRadius.TopLeft==8&&action.CornerRadius.TopLeft==8&&action.Background==Bar.Mint
+            &&((Controls.TextBlock)action.Child).Text==(snap?"Go":"Set"),"rounded delay controls");
+        Check(input.SelectedText==input.Text&&input.Text.Length>0,"custom delay selects value");
+        return input;
+    }
+    static void DelayKey(Controls.TextBox input,Key key){
+        input.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(input),Environment.TickCount,key){
+            RoutedEvent=Keyboard.PreviewKeyDownEvent});
+    }
+    static void RecordDelays(Bar bar){
+        string file=Get<string>(bar,"settingsFile");
+        string temp=Path.GetTempFileName();
+        int original=Get<int>(bar,"delay");
+        try{
+            Set(bar,"settingsFile",temp);
+            Controls.Border action;
+            var input=EditDelay(bar,false,out action);
+            input.Text="300";Click(action);
+            Check(Get<int>(bar,"delay")==300&&File.ReadAllLines(temp)[0].Split(',')[4]=="300","record saves custom delay");
+            Call(bar,"Options");
+            var rows=MenuItems(bar).Children;
+            var trigger=(Controls.StackPanel)((Controls.Border)rows[rows.Count-2]).Child;
+            Check(((Controls.TextBlock)trigger.Children[0]).Text=="\uE73E"
+                &&((Controls.TextBlock)trigger.Children[1]).Text=="Custom (300s)","checked custom delay");
+            Call(bar,"CloseMenu");
+            input=EditDelay(bar,false,out action);
+            input.Text="0";DelayKey(input,Key.Enter);
+            Check(Get<int>(bar,"delay")==0,"record accepts zero");
+        }finally{
+            Set(bar,"settingsFile",file);Set(bar,"delay",original);File.Delete(temp);Call(bar,"Build");
+        }
+    }
+    static void Click(UIElement target){
+        target.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){
+            RoutedEvent=UIElement.MouseLeftButtonUpEvent});
+    }
+    static void Press(UIElement target,int clicks){
+        var down=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){
+            RoutedEvent=UIElement.PreviewMouseLeftButtonDownEvent};
+        typeof(MouseButtonEventArgs).GetProperty("ClickCount").GetSetMethod(true).Invoke(down,new object[]{clicks});
+        target.RaiseEvent(down);
+        Click(target);
+    }
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,[System.Runtime.InteropServices.Out] int[] rect);
+    // Physical pixels: Window.Left reports either the requested value or the pixel-rounded one.
+    static int LeftPixel(Window w){
+        var rect=new int[4];
+        GetWindowRect(Handle(w),rect);
+        return rect[0];
+    }
+    static bool Near(double a,double b){return Math.Abs(a-b)<0.01;}
+    static void MorphingPill(Bar bar){
+        Action<AppState,CaptureMode,string> expect=(state,mode,label)=>
+            Check(Get<AppState>(bar,"state")==state&&Get<CaptureMode>(bar,"mode")==mode,label);
+        bar.Begin();
+        int left=LeftPixel(bar);
+        double rec=ModeButton(bar,CaptureMode.Record).ActualWidth;
+        Check(ModeText(ModeButton(bar,CaptureMode.Record))=="Rec"&&ModeButton(bar,CaptureMode.Snap).Background==Bar.Mint,"snap active before box");
+        Click(ModeButton(bar,CaptureMode.Record));
+        expect(AppState.Selecting,CaptureMode.Record,"rec switches mode before box");
+        var button=ModeButton(bar,CaptureMode.Record);
+        Check(ModeText(button)=="Rec"&&button.Background==Bar.Mint&&button.Effect==Bar.Bloom,"rec highlighted before box");
+        Check(LeftPixel(bar)==left&&Near(button.ActualWidth,rec),"left edge stable before box");
+        Click(button);
+        expect(AppState.Selecting,CaptureMode.Record,"rec without a box does not record");
+        Click(ModeButton(bar,CaptureMode.Snap));
+        expect(AppState.Selecting,CaptureMode.Snap,"snap switches back before box");
+        Check(LeftPixel(bar)==left,"left edge restored before box");
+        Call(bar,"Cancel");
+
+        var area=Forms.Screen.PrimaryScreen.WorkingArea;
+        var middle=new R(area.Left+area.Width/2-60,area.Top+100,120,80);
+        ReadySnap(bar,middle);
+        left=LeftPixel(bar);
+        double k=Get<double>(bar,"dpiScale");
+        Check(Math.Abs(left+bar.ActualWidth*k/2-(middle.Left+middle.Width/2))<=2,"new box centers toolbar");
+        Check(ModeText(ModeButton(bar,CaptureMode.Record))=="Rec","snap mode keeps rec label with a box");
+        double snapWidth=bar.ActualWidth;
+        for(int i=0;i<2;i++){
+            Click(ModeButton(bar,CaptureMode.Record));
+            expect(AppState.Ready,CaptureMode.Record,"rec switches mode with a box");
+            button=ModeButton(bar,CaptureMode.Record);
+            Check(ModeText(button)=="Start"&&Near(button.ActualWidth,rec),"start keeps rec width");
+            Check(!Near(bar.ActualWidth,snapWidth)&&LeftPixel(bar)==left,"left edge stable snap to rec");
+            Click(ModeButton(bar,CaptureMode.Snap));
+            expect(AppState.Ready,CaptureMode.Snap,"snap switches back from start");
+            Check(ModeText(ModeButton(bar,CaptureMode.Record))=="Rec"&&LeftPixel(bar)==left,"left edge stable rec to snap");
+        }
+        var moved=new R(middle.X-100,middle.Y,middle.Width,middle.Height);
+        var s=Get<Selection>(bar,"sel");
+        s.SetMode(SelectionMode.Adjust,moved);s.changed();
+        Check(Math.Abs(LeftPixel(bar)-(left-100))<=1,"moved box re-centers toolbar");
+        bar.SwitchMode(CaptureMode.Record);
+        button=ModeButton(bar,CaptureMode.Record);
+        Press(button,2);
+        expect(AppState.Ready,CaptureMode.Record,"double-click on rec does not start recording");
+        Press(button,1);
+        expect(AppState.Delay,CaptureMode.Record,"start begins recording");
+        Call(bar,"Cancel");
+        Check(Get<AppState>(bar,"placedState")==AppState.Idle,"reset clears toolbar anchor");
+    }
+    static void StableWidths(Bar bar,R box){
+        Func<double> width=()=>{Call(bar,"Build");bar.UpdateLayout();return Bar.FaceSize(bar).Width;};
+        var tool=Get<InkToolState>(bar,"tool");
+        ReadySnap(bar,box);
+        double expected=width();
+        foreach(InkInteraction use in new[]{InkInteraction.Draw,InkInteraction.Erase})
+            foreach(InkShape shape in Enum.GetValues(typeof(InkShape))){
+                Call(bar,"SetTool",new InkToolState(use,shape));
+                Check(Near(width(),expected),"shapes width "+use+" "+shape);
+            }
+        Call(bar,"SetTool",new InkToolState(InkInteraction.Erase,InkShape.Arrow));width();
+        var shapeLine=(Controls.StackPanel)Get<Controls.Border>(bar,"shapesButton").Child;
+        Check(((Controls.TextBlock)shapeLine.Children[0]).Text.StartsWith("Arrow"),"eraser keeps shape label");
+        Call(bar,"SetTool",tool);
+        Call(bar,"Cancel");
+
+        bar.Begin();bar.SwitchMode(CaptureMode.Record);
+        bool mic=Get<bool>(bar,"mic");int delay=Get<int>(bar,"delay");
+        expected=width();
+        foreach(bool on in new[]{false,true}){Set(bar,"mic",on);Check(Near(width(),expected),"mic width "+on);}
+        foreach(int seconds in new[]{0,1,3,5,10}){Set(bar,"delay",seconds);Check(Near(width(),expected),"countdown width "+seconds);}
+        Set(bar,"mic",mic);
+
+        Set(bar,"state",AppState.Delay);
+        Set(bar,"until",DateTime.UtcNow.AddSeconds(9.9));expected=width();
+        Check(Get<Controls.TextBlock>(bar,"time").Text=="Starting in 10s","two-digit countdown");
+        Set(bar,"until",DateTime.UtcNow.AddSeconds(8.9));Check(Near(width(),expected),"countdown digits width");
+        Set(bar,"delay",delay);
+
+        Set(bar,"rec",FormatterServices.GetUninitializedObject(typeof(Recorder)));
+        Set(bar,"captureBox",box);
+        Set(bar,"state",AppState.Live);expected=width();int left=LeftPixel(bar);double height=Bar.FaceSize(bar).Height;
+        Set(bar,"state",AppState.Paused);
+        Check(Near(width(),expected)&&LeftPixel(bar)==left,"pause keeps toolbar width and left edge");
+        Set(bar,"state",AppState.Saving);width();
+        Check(Near(Bar.FaceSize(bar).Height,height),"saving keeps toolbar height");
+        Call(bar,"Reset");
+
+        bar.Begin();Call(bar,"Settings");
+        var menu=Get<DelayMenu>(bar,"menu");
+        var items=(Controls.StackPanel)((Controls.Border)menu.Content).Child;
+        var tabs=(Controls.Panel)((Controls.Border)items.Children[0]).Child;
+        var bodies=(Controls.Grid)items.Children[2];
+        var size=Bar.FaceSize(menu);
+        Check(bodies.Children[0].Visibility==Visibility.Visible&&bodies.Children[1].Visibility==Visibility.Hidden,"settings tab first");
+        Click(tabs.Children[1]);menu.UpdateLayout();
+        Check(bodies.Children[0].Visibility==Visibility.Hidden&&bodies.Children[1].Visibility==Visibility.Visible
+            &&Bar.FaceSize(menu)==size,"help tab keeps popup size");
+        Call(bar,"CloseMenu");Call(bar,"Cancel");
+    }
+    static void ModeHandoff(Bar bar){
+        bool original=Get<bool>(bar,"excluded");
+        var clipboard=Get<ClipboardCopier>(bar,"clipboard");
+        int copies=0;
+        Set(bar,"clipboard",new ClipboardCopier(image=>copies++));
+        bar.Begin();
+        var box=R.Empty;
+        foreach(string scenario in new[]{"empty","boxed","bar","overlay","menu","toast","stale"}){
+            var snap=Get<Selection>(bar,"sel");
+            if(scenario=="boxed"){
+                box=new R(30,30,120,80);
+                snap.SetMode(SelectionMode.Adjust,box);snap.changed();
+            }
+            var old=Get<FrozenScreen>(bar,"frozen");
+            bool overlap=false;
+            snap.Closing+=(sender,args)=>{
+                var incoming=Get<Selection>(bar,"sel");
+                overlap=incoming!=null&&incoming!=snap&&incoming.IsVisible&&Above(bar,incoming);
+                bar.SwitchMode(CaptureMode.Snap);
+            };
+            bar.SwitchMode(CaptureMode.Record);
+            var rec=Get<Selection>(bar,"sel");
+            Check(overlap&&rec.AllowsTransparency&&rec.box==box&&old.BitmapSource==null,"Record overlap and re-entry "+scenario);
+            Set(bar,"excluded",scenario!="bar");
+            rec.Excluded=scenario!="overlay";
+            if(scenario=="menu")Call(bar,"Options");
+            if(scenario=="toast")Call(bar,"ShowCopyToast");
+            bool visible=scenario=="empty"||scenario=="boxed"||scenario=="stale";
+            bool barVisible=false,recVisible=false,closedAfterShow=false;
+            int captures=0,before=copies;
+            bool popupVisible=false;
+            captureProbe=()=>{
+                captures++;barVisible=bar.IsVisible;recVisible=rec.IsVisible;
+                var toast=Get<Window>(bar,"copyToast");
+                popupVisible=Get<DelayMenu>(bar,"menu")!=null||(toast!=null&&toast.IsVisible);
+            };
+            rec.Closing+=(sender,args)=>{
+                var incoming=Get<Selection>(bar,"sel");
+                closedAfterShow=incoming!=null&&incoming!=rec&&incoming.IsVisible;
+            };
+            bar.SwitchMode(CaptureMode.Snap);
+            captureProbe=null;
+            var next=Get<Selection>(bar,"sel");
+            Check(captures==1&&!popupVisible&&barVisible==visible&&recVisible==visible,"capture visibility "+scenario);
+            Check(closedAfterShow&&!next.AllowsTransparency&&Above(bar,next)&&next.box==box
+                &&Get<FrozenScreen>(bar,"frozen")!=old&&next.SnapDrawMode==!box.IsEmpty,"Snap handoff "+scenario);
+            Check(copies==before,"switch defers copy "+scenario);
+            if(scenario=="stale")bar.SwitchMode(CaptureMode.Record);
+            Pump();
+            Check(copies==before+(box.IsEmpty||scenario=="stale"?0:1),"deferred session copy "+scenario);
+        }
+        Call(bar,"Cancel");
+        Set(bar,"excluded",original);Set(bar,"clipboard",clipboard);
+    }
+    static Action captureProbe;
     static void Lifecycle(){
-        var bar=new Bar(TestScreen);
+        var bar=new Bar(()=>{if(captureProbe!=null)captureProbe();return TestScreen();});
+        ModeHandoff(bar);
         Action<AppState> expect=next=>Check(Get<AppState>(bar,"state")==next,"expected "+next);
         expect(AppState.Idle);
         bar.Begin();
         expect(AppState.Selecting);
         var initial=Get<FrozenScreen>(bar,"frozen");
         int recordDelay=Get<int>(bar,"delay");
-        Call(bar,"SnapDelayMenu");
-        Call(bar,"StartSnapDelay",3);
+        Controls.Border go;
+        var input=EditDelay(bar,true,out go);
+        DelayKey(input,Key.Escape);
+        Check(Get<DelayMenu>(bar,"menu")==null,"escape closes editor");
+        input=EditDelay(bar,true,out go);
+        foreach(string invalid in new[]{"","0","301"}){
+            input.Text=invalid;Click(go);
+            Check(((Controls.Border)((Controls.StackPanel)input.Parent).Parent).BorderBrush==Bar.Coral
+                &&Get<DelayMenu>(bar,"menu")!=null,"invalid snap delay "+invalid);
+        }
+        input.Text="3";DelayKey(input,Key.Enter);
         expect(AppState.Delay);
         Check(!bar.ShowActivated&&Get<Selection>(bar,"sel")==null&&Get<FrozenScreen>(bar,"frozen")==null
             &&initial.BitmapSource==null&&Get<DelayMenu>(bar,"menu")==null,"delay releases capture and menu");
@@ -554,10 +865,15 @@ class StateMachineTest {
         Check(drag.ThresholdCrossed && s.box.IsEmpty,"minimum height");
         Call(s,"UpdateDrag",new Point(251,151));
         Check(Get<SelectionMode>(s,"mode")==SelectionMode.Adjust,"adjust mode");
+        var glow=Get<System.Windows.Shapes.Rectangle>(s,"frame");
+        var grips=Get<Controls.Border[]>(s,"handles");
+        Check(glow.Effect==null&&Array.TrueForAll(grips,g=>g.Effect==null)&&glow.StrokeDashArray==null,"plain frame while dragging");
         Check(s.box.Width>=16 && s.box.Height>=16 && ((s.box.Width|s.box.Height)&1)==0,"even dimensions");
         expect(AppState.Ready);
         LoseCapture(s);
         Check(!s.IsDragging && bar.IsVisible,"lost capture restores toolbar");
+        Check(glow.Effect==Bar.FrameBloom&&Array.TrueForAll(grips,g=>g.Effect==Bar.Bloom)
+            &&glow.StrokeDashArray.Count==2&&glow.StrokeDashArray[0]==3&&glow.StrokeDashArray[1]==2,"glow and dashes return after drag");
         var box=s.box;
         Check(Get<R>(bar,"captureBox")==box,"box synchronized");
         Check(Get<CaptureMode>(bar,"mode")==CaptureMode.Snap&&s.SnapDrawMode,"default snap");
@@ -567,8 +883,8 @@ class StateMachineTest {
         Check(toast!=null&&toast.IsVisible&&!toast.ShowActivated&&toast.Topmost,"copy toast shown");
         double k=s.scale;
         var boxDip=new Rect(s.box.X/k,s.box.Y/k,s.box.Width/k,s.box.Height/k);
-        var toastRect=new Rect(toast.Left,toast.Top,toast.ActualWidth,toast.ActualHeight);
-        Check(!toastRect.IntersectsWith(boxDip)&&!toastRect.IntersectsWith(new Rect(bar.Left,bar.Top,bar.ActualWidth,bar.ActualHeight)),"toast clear of snap and toolbar");
+        var toastRect=FaceBounds(toast);
+        Check(!toastRect.IntersectsWith(boxDip)&&!toastRect.IntersectsWith(FaceBounds(bar)),"toast clear of snap and toolbar");
         int styles=GetWindowLong(new System.Windows.Interop.WindowInteropHelper(toast).Handle,-20);
         Check((styles&0x080000A0)==0x080000A0,"click-through toast");
         var copied=ReadClipboard(bar);
@@ -629,7 +945,7 @@ class StateMachineTest {
         Check(pixel[2]==0,"auto-copy clear");
         Call(bar,"ToggleEraser");Call(bar,"ShapesMenu");
         var choices=(Controls.StackPanel)((Controls.Border)Get<DelayMenu>(bar,"menu").Content).Child;
-        Check(choices.Children.Count==4,"four drawing tools");
+        CheckShapeIcons(bar,Get<Color>(bar,"penColor"));
         choices.Children[1].RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){
             RoutedEvent=UIElement.MouseLeftButtonUpEvent
         });
@@ -644,10 +960,19 @@ class StateMachineTest {
         Check(s.GetStrokes()[0].Shape==InkShape.Arrow&&pixel[2]>200&&Get<Controls.Border>(bar,"undoButton").IsEnabled,"copy arrow");
         s.UndoStroke();Call(bar,"SelectShape",InkShape.Freehand);
         s.StartDrag(s.CreateDrag(center));LoseCapture(s);
+        Check(!s.AllowsTransparency&&s.Background==System.Windows.Media.Brushes.Black,"snap window opaque");
+        var snapWindow=s;
         bar.SwitchMode(CaptureMode.Record);
+        s=Get<Selection>(bar,"sel");
+        Check(s!=snapWindow&&!snapWindow.IsVisible&&s.IsVisible&&s.AllowsTransparency,"record gets its own transparent window");
+        Layers(s,false);
         Check(!toast.IsVisible,"record hides toast");
         Check(first.BitmapSource==null&&!s.SnapDrawMode&&!s.HasStrokes&&s.box==box,"record releases snap");
+        var recordWindow=s;
         bar.SwitchMode(CaptureMode.Snap);
+        s=Get<Selection>(bar,"sel");
+        Check(s!=recordWindow&&!recordWindow.IsVisible&&s.IsVisible&&!s.AllowsTransparency,"snap gets its own opaque window");
+        Layers(s,true);
         Check(Get<FrozenScreen>(bar,"frozen")!=first&&s.SnapDrawMode&&Get<R>(bar,"captureBox")==box,"fresh snap");
         s.StartDrag(s.CreateDrag(a));Call(s,"UpdateDrag",new Point(40,40));LoseCapture(s);
         Check(s.box.Width>box.Width&&ReadClipboard(bar).PixelWidth==s.box.Width,"resize refreshes clipboard");
@@ -666,22 +991,54 @@ class StateMachineTest {
         Check(ReadClipboard(bar).PixelWidth==s.box.Width,"new crop refreshes clipboard");
         s.SetMode(SelectionMode.Adjust,box);s.changed();
         Call(bar,"Settings");Check(Get<DelayMenu>(bar,"menu")!=null,"settings");
+        var toolbar=(Controls.Border)bar.Content;
+        var settings=(Controls.Border)Get<DelayMenu>(bar,"menu").Content;
+        Check(toolbar.Background.ToString()=="#FF06080C"&&settings.Background==toolbar.Background,"obsidian surfaces");
+        Check(toolbar.BorderBrush.ToString()=="#FF2A3548"&&settings.BorderBrush==toolbar.BorderBrush,"ice borders");
+        Check(Bar.Mint.ToString()=="#FFE0F2FE"&&Bar.Dark.ToString()=="#FF05070B","ice accent contrast");
+        Check(Bar.Sky.ToString()=="#FF38BDF8"&&Bar.Coral.ToString()=="#FFFF4554","selection and record accents");
         var gear=Get<Controls.Border>(bar,"settingsGear");
         var dot=Get<Controls.Border>(bar,"updateDot");
         var button=Get<Controls.Border>(bar,"updateButton");
         var label=(Controls.TextBlock)button.Child;
         Check((string)gear.ToolTip=="Settings"&&dot.Visibility==Visibility.Collapsed,"ordinary settings gear");
-        Check(label.Text=="Check for updates"&&button.Background!=Bar.Mint,"ordinary update button");
+        Check(Controls.ToolTipService.GetInitialShowDelay(gear)==250&&
+            Controls.ToolTipService.GetBetweenShowDelay(button)==100,"toolbar and menu tooltip timing");
+        var tip=new Controls.ToolTip{Content=gear.ToolTip};
+        tip.ApplyTemplate();
+        var tipFace=(Controls.Border)System.Windows.Media.VisualTreeHelper.GetChild(tip,0);
+        Check(tipFace.Background==Bar.Surface&&tipFace.BorderBrush==Bar.Edge&&
+            tipFace.BorderThickness==new Thickness(1)&&tipFace.CornerRadius==new CornerRadius(8)&&
+            tipFace.Padding==new Thickness(8,5,8,5)&&tip.Foreground==Bar.Pale&&tip.FontSize==12,
+            "Ice Bloom tooltip template");
+        Check(label.Text=="Check for updates"&&button.Background.ToString()=="#FF0D1118","ordinary update button");
         Set(bar,"availableUpdateVersion","v0.98");Call(bar,"RefreshUpdateControls");
         Check((string)gear.ToolTip=="Settings (v0.98 available)"&&dot.Visibility==Visibility.Visible,"live gear refresh");
-        Check(dot.Width==6&&dot.Height==6&&((System.Windows.Media.SolidColorBrush)dot.Background).Color==Color.FromRgb(239,68,68),"red update dot");
+        Check(dot.Width==8&&dot.Height==8&&((System.Windows.Media.SolidColorBrush)dot.Background).Color==Color.FromRgb(239,68,68),"red update dot");
         Check(label.Text=="Update to v0.98"&&button.Background==Bar.Mint&&label.Foreground==Bar.Dark,"live update offer");
+        Check(button.Effect==Bar.Bloom&&Bar.Bloom.IsFrozen&&Bar.Bloom.ShadowDepth==0&&
+            Bar.Bloom.BlurRadius==14&&Bar.Bloom.Opacity==0.55&&Bar.Bloom.Color==Color.FromRgb(147,197,253),"ice update glow");
+        Check(toolbar.Effect==Bar.SurfaceBloom&&settings.Effect==toolbar.Effect&&toolbar.Margin.Left>=Bar.SurfaceBloom.BlurRadius
+            &&settings.Margin.Bottom>=20&&Bar.SurfaceBloom.IsFrozen,"padded surface glow");
+        Check(gear.Background==Bar.Inset&&gear.BorderBrush==Bar.Edge&&gear.BorderThickness.Left==1,"recessed gear");
+        Check(dot.Effect==Bar.AlertBloom&&Bar.AlertBloom.BlurRadius==8&&Bar.AlertBloom.Opacity==0.85,"update dot glow");
+        Check(Get<System.Windows.Shapes.Rectangle>(s,"frame").Effect==Bar.FrameBloom&&Bar.FrameBloom.BlurRadius==16,"crop glow");
+        foreach(var handle in Get<Controls.Border[]>(s,"handles"))Check(handle.Background==Bar.Mint&&handle.Effect==Bar.Bloom,"ice handle");
         Set(bar,"background",BackgroundOperation.CheckingUpdate);Call(bar,"UpdateStatus","Checking…");
         Check(label.Text=="Checking…"&&button.Background!=Bar.Mint,"manual check takes precedence");
         Set(bar,"background",BackgroundOperation.None);Set(bar,"availableUpdateVersion",null);Call(bar,"UpdateStatus","Check for updates");
         Check(dot.Visibility==Visibility.Collapsed&&(string)gear.ToolTip=="Settings"&&label.Text=="Check for updates","cleared update offer");
         Call(bar,"CloseMenu");
         bar.SwitchMode(CaptureMode.Record);
+        s=Get<Selection>(bar,"sel");
+        foreach(FrameworkElement element in Get<Controls.StackPanel>(bar,"row").Children)
+            Check(element.Effect!=Bar.RecordBloom,"no separate record button");
+        var recButton=ModeButton(bar,CaptureMode.Record);
+        Check(recButton.Effect==Bar.RecordBloom&&recButton.Background.ToString()=="#29FF4554"&&recButton.BorderBrush==Bar.Coral,"record pill");
+        var recLine=(Controls.StackPanel)recButton.Child;
+        var play=(Controls.TextBlock)recLine.Children[0];
+        Check(play.Text=="\uE768"&&play.Foreground==Bar.Coral&&play.Effect==Bar.RecordBloom&&ModeText(recButton)=="Start"&&
+            ((Controls.TextBlock)recLine.Children[1]).Foreground.ToString()=="#FFFFE4E6","play icon and label");
         Set(s,"drag",s.CreateDrag(new Point(150,100)));
         Check(Get<SelectionDrag>(s,"drag").Kind==DragKind.Move,"move");
         Call(s,"UpdateDrag",new Point(-500,-500));
@@ -696,11 +1053,14 @@ class StateMachineTest {
         Call(s,"UpdateDrag",new Point(30,30));
         Check(s.box.Width>box.Width && Get<SelectionMode>(s,"mode")==SelectionMode.PausedHandles,"paused resize");
         LoseCapture(s);
+        Check(Array.TrueForAll(Get<Controls.Border[]>(s,"handles"),g=>g.Effect==Bar.Bloom),"paused handles glow after resize");
         s.SetMode(SelectionMode.Adjust,box);
         s.changed();
+        RecordDelays(bar);
         Call(bar,"Options");
         Check(Get<DelayMenu>(bar,"menu")!=null,"open menu");
         var menu=Get<DelayMenu>(bar,"menu");
+        Check(((Controls.Border)menu.Content).Effect==Bar.SurfaceBloom,"delay glow");
         Set(menu,"state",MenuState.Dismissing);
         var up=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){
             RoutedEvent=Mouse.PreviewMouseUpEvent
@@ -742,6 +1102,8 @@ class StateMachineTest {
         Call(bar,"Reset");
         ClipboardSession(bar,box);
         Gating(bar,box);
+        MorphingPill(bar);
+        StableWidths(bar,box);
         // Model a drop that arrived before the background encoder finished.
         var pending=new MoveSession(box,true);
         pending.Drop.SetResult(box);
